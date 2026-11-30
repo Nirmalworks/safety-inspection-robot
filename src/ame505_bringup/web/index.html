@@ -278,10 +278,17 @@
       <button class="tbtn" onclick="act('add_checkpoint')" title="save current spot as a patrol checkpoint">+ Checkpoint here</button>
       <button class="tbtn" onclick="nm.fit()">Fit</button>
       <label class="chk" style="margin:0 0 0 6px"><input type="checkbox" id="follow" checked> follow robot</label>
+      <label class="chk" style="margin:0 0 0 6px" title="where the robot went: wheel odometry vs EKF vs AMCL map pose"><input type="checkbox" id="traces" checked> path traces</label>
+      <button class="tbtn" onclick="act('trace_reset')" title="start the three traces again from the robot's current position">↺ Reset traces</button>
     </div>
     <div class="mapwrap"><canvas id="mapcanvas"></canvas><div id="maphint" class="maphint">No saved map yet. Make one with "Start mapping".</div>
       <div id="mapbanner" class="mapbanner" style="display:none"></div></div>
     <div class="navbar"><span id="navstat">–</span><span id="cplist"></span></div>
+    <div class="legend" id="trLegend" style="display:none;font-size:13px">
+      <span><i style="background:#22c55e"></i>AMCL map pose (EKF + lidar matched to the saved map)</span>
+      <span><i style="background:#38bdf8"></i>EKF only (wheels + IMU, no map)</span>
+      <span><i style="background:#facc15"></i>wheel odometry only</span>
+      <span id="trDrift" style="color:var(--txt)"></span></div>
   </div>
 
   <div class="card" id="hzcard">
@@ -308,6 +315,7 @@
       <div class="chart"><div class="t">Nearest lidar obstacle (m) <b id="tNear"></b></div><canvas id="tcNear"></canvas></div>
       <div class="chart"><div class="t">Robot speed (m/s) <b id="tSpd"></b></div><canvas id="tcSpd"></canvas></div>
       <div class="chart"><div class="t">Camera rate (Hz) <b id="tCam"></b></div><canvas id="tcCam"></canvas></div>
+      <div class="chart" style="grid-column:span 2"><div class="t">Drift without the map (m): <b style="color:#38bdf8">EKF</b> and <b style="color:#facc15">wheel odometry</b> vs the AMCL pose</div><canvas id="tcDrift"></canvas></div>
     </div>
   </div>
 
@@ -674,6 +682,15 @@ const nm = (() => {
     // lidar
     g.fillStyle = '#ff3b3b';
     for (const [x, y] of st.scan || []) { const [p, q] = toPx(x, y); g.fillRect(p - 1.5, q - 1.5, 3, 3); }
+    // path traces: wheel odometry (yellow), EKF (blue), AMCL map pose (green); all start at the same point
+    const tr = st.traces;
+    if (tr && $('traces').checked) {
+      const line = (pts, color, w, dash) => { if (!pts || pts.length < 2) return; g.strokeStyle = color; g.lineWidth = w;
+        g.setLineDash(dash); g.beginPath(); pts.forEach(([x, y], i) => { const [p, q] = toPx(x, y); i ? g.lineTo(p, q) : g.moveTo(p, q); });
+        g.stroke(); g.setLineDash([]); const [p, q] = toPx(...pts[pts.length - 1]); g.fillStyle = color; g.beginPath(); g.arc(p, q, 4, 0, 7); g.fill(); };
+      line(tr.wheel, '#facc15', 2.5, [7, 5]); line(tr.ekf, '#38bdf8', 2.5, [3, 4]); line(tr.amcl, '#22c55e', 3.5, []);
+      if (tr.amcl && tr.amcl.length) { const [p, q] = toPx(...tr.amcl[0]); g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.arc(p, q, 6, 0, 7); g.stroke(); }
+    }
     // checkpoints
     (st.checkpoints || []).forEach((c, i) => {
       const [p, q] = toPx(c.x, c.y); g.fillStyle = '#f7dc6f'; g.beginPath(); g.arc(p, q, 9, 0, 7); g.fill();
@@ -745,6 +762,10 @@ const nm = (() => {
     $('hLoc').textContent = st.loc ? `${st.loc.quality} ±${st.loc.pos_std_m} m` : '–';
     $('hLoc').style.color = st.loc ? ({good: 'var(--ok)', fair: 'var(--warn)'}[st.loc.quality] || 'var(--bad)') : '';
     window.navSt = st;
+    const T = st.traces, D = T && T.drift;
+    $('trLegend').style.display = T ? '' : 'none';
+    if (D) $('trDrift').innerHTML = `travelled <b>${D.travelled_m.toFixed(1)} m</b> · drift vs AMCL: EKF <b style="color:#38bdf8">${D.ekf_m.toFixed(2)} m, ${D.ekf_yaw_deg}°</b>` +
+      (D.wheel_m != null ? ` · wheel odometry <b style="color:#facc15">${D.wheel_m.toFixed(2)} m, ${D.wheel_yaw_deg}°</b>` : '');
     const L = st.loc, locTxt = L ? `  ·  Localization ${L.quality.toUpperCase()} (±${L.pos_std_m} m, ±${L.yaw_std_deg}°)` : '';
     $('navstat').textContent = (st.robot ? `Robot (${st.robot.x.toFixed(2)}, ${st.robot.y.toFixed(2)}, ${(st.robot.yaw * 57.3).toFixed(0)}°)` : '') + locTxt + '  ·  ' + txt;
     if (st.live && st.mode === 'navigation' && st.phase === 'ready' && !autoGoalDone) { autoGoalDone = true; setTool('goal'); }
@@ -904,6 +925,9 @@ const nm = (() => {
     const draw = (k, id, lab, col, dp) => { const p = tel[k]; $(lab).textContent = p.length ? p[p.length - 1][1].toFixed(dp) : '–';
       if (p.length > 1) lineChart($(id), [{pts: p, color: col, w: 2, fill: col + '22'}], {x0: t - 120, x1: t, dp}); };
     draw('bat', 'tcBat', 'tBat', '#22c55e', 2); draw('near', 'tcNear', 'tNear', '#f87171', 2); draw('spd', 'tcSpd', 'tSpd', '#38bdf8', 2); draw('cam', 'tcCam', 'tCam', '#a78bfa', 1);
+    const h = ((window.navSt || {}).traces || {}).hist || [];
+    if (h.length > 1) lineChart($('tcDrift'), [{pts: h.map(r => [r[0], r[1]]), color: '#38bdf8', w: 2.5},
+      ...(h[0][2] != null ? [{pts: h.map(r => [r[0], r[2]]), color: '#facc15', w: 2.5}] : [])], {y0: 0, xlabel: 'time since reset (s)'});
   }, 1000);
 })();
 </script>

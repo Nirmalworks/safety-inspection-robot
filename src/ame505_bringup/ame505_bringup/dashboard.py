@@ -50,6 +50,7 @@ from ame505_bringup.motor_stop import board_stop
 from ame505_bringup.paths import checkpoints_file, data_dir, map_db, map_yaml
 from ame505_bringup.reconstruct_3d import mat_uncompress
 from ame505_bringup.save_3d_map import write_ply
+from ame505_bringup.traces import Traces
 
 PORT = int(os.environ.get('AME505_DASHBOARD_PORT', '8505'))
 WEB = os.path.join(get_package_share_directory('ame505_bringup'), 'web')
@@ -92,6 +93,9 @@ class Sensors(Node):
         self._sub(Image, '/depth_cam/rgb/image_raw', self.on_rgb, sd)
         self._sub(Image, '/depth_cam/depth/image_raw', self.on_depth, sd)
         self._sub(Odometry, '/odom', self.on_odom, sd)
+        # path traces on the map: wheel odometry vs EKF vs AMCL map pose (drift demo)
+        self.traces = Traces()
+        self._sub(Odometry, '/odom_raw', self.on_odom_raw, sd)
         self._sub(Imu, '/imu', self.on_imu, sd)
         self._sub(Joy, '/joy', self.on_joy, 10)
         self._sub(UInt16, '/ros_robot_controller/battery', self.on_batt, 10)
@@ -123,6 +127,7 @@ class Sensors(Node):
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.nav_cancel_all = self.create_client(CancelGoal, 'navigate_to_pose/_action/cancel_goal')
         self.goal_handle = None
+        self.create_timer(0.2, lambda: self.traces.tick(self.robot_pose('map')))
         self.goal = None
         self.nav_state = {'state': 'idle'}
         self.map_png, self.map_info, self.map_ver = None, None, 0
@@ -214,9 +219,15 @@ class Sensors(Node):
             'min_m': round(float(valid.min()) / 1000, 2) if valid.size else None,
         }, '/depth_cam/depth/image_raw')
 
+    def on_odom_raw(self, m):
+        t = m.twist.twist
+        self.traces.on_wheel(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, t.linear.x, t.linear.y, t.angular.z)
+        self.rate['/odom_raw'].tick()
+
     def on_odom(self, m):
         p, q, t = m.pose.pose.position, m.pose.pose.orientation, m.twist.twist
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        self.traces.on_ekf(p.x, p.y, yaw)
         self.set('odom', {'x': round(p.x, 2), 'y': round(p.y, 2), 'yaw_deg': round(math.degrees(yaw), 1),
                           'vx': round(t.linear.x, 2), 'vy': round(t.linear.y, 2),
                           'wz': round(t.angular.z, 2)}, '/odom')
@@ -1252,7 +1263,7 @@ def create_app(node, mgr):
                 'home': get_home(name) if name else None, 'checkpoints': load_checkpoints(name),
                 'gtsam': node.gtsam_overlay('map') if mgr.gtsam_running() else None,
                 'loc': loc, 'particles': list(node.particles) if mgr.mode == 'navigation' else [],
-                'kind': mgr.kind,
+                'kind': mgr.kind, 'traces': node.traces.snapshot(),
             })
         if mgr.running() and mgr.mode == 'drive' and mgr.gtsam_running():
             # Just driving (no map): show GTSAM vs wheel/EKF odometry live in the odom frame.
@@ -1276,10 +1287,14 @@ def create_app(node, mgr):
         body = request.get_json(silent=True) or {}
         if action == 'start_drive':
             ok, msg = mgr.start('drive', None, rviz=bool(body.get('rviz')))
+        elif action == 'trace_reset':
+            node.traces.reset()
+            ok, msg = True, 'Path traces reset: wheel, EKF and AMCL traces start again from here.'
         elif action == 'start_mapping':
             ok, msg = mgr.start('mapping', body.get('map', 'lab2d'), bool(body.get('new')), bool(body.get('rviz')),
                                 map3d=bool(body.get('map3d')), camera=bool(body.get('camera')))
         elif action == 'start_navigation':
+            node.traces.reset()
             ok, msg = mgr.start('navigation', body.get('map', 'lab2d'), rviz=bool(body.get('rviz')),
                                 camera=bool(body.get('camera')))
         elif action == 'stop_save':
