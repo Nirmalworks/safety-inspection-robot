@@ -16,6 +16,8 @@ Runs on a laptop with Python 3, NumPy, OpenCV and PyYAML. No ROS, no robot.
 | Predict | `python3 ml/predict.py <model.pkl or .pt> <image or folder>` | new photos: decision, confidence, "check" when unsure, burst decision |
 | Synthetic data | `python3 ml/cutpaste.py <dataset>` then `python3 ml/synth_eval.py <dataset>` | RGB-D cut-and-paste hazard frames; leak-free leave-one-scene-out comparison with and without them |
 | Classifier + anomaly | `python3 ml/anomaly_eval.py <dataset> [--save-final M.pkl] [--save-folds DIR]` | adds "does this place look normal?" (kNN distance to clear frames); nested leave-one-scene-out; saved models for `predict.py` |
+| Live check on the robot | `python3 ml/live_hazard.py --robot ubuntu@<robot-ip> --model classifier_anomaly.pkl --say` | laptop watches the robot's dataset over SSH; after each "Burst here" it scores the burst and writes HAZARD / NORMAL plus RGB, depth and 3D views and per-frame scores to `inspections/`, shown in the dashboard's Hazard detection panel. Needs `patch_bank.npz` next to the model and `pip install ultralytics` for the person labels |
+| Where (SPADE) | `python3 ml/where.py build <dataset>` | reference bank of clear frames for the anomaly map (Cohen & Hoshen 2020, RGB + HHA); `ml/hazard_viz.py` draws the 2D box, depth view and RGB-D point-cloud 3D box. Explanation only: the decision is `predict.py`'s |
 | Tests | `python3 -m pytest ml/` | geometry of the rule, split rules, metrics, HOG, floor fit |
 | Placeholder data | `python3 ml/fake_dataset.py /tmp/fake` | rendered floor / wall / box scenes in the real file layout, to try the commands above |
 
