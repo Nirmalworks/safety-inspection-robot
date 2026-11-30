@@ -7,8 +7,9 @@
 <style>
   :root{--bg:#0b0f14;--bg2:#0f141b;--card:#121821;--line:#1f2833;--line2:#2a3542;--txt:#dbe3ec;--mut:#7d8a99;
         --ok:#22c55e;--warn:#eab308;--bad:#ef4444;--acc:#38bdf8;--acc2:#0ea5e9;--vio:#a78bfa;
-        --mono:ui-monospace,SFMono-Regular,"JetBrains Mono",Menlo,Consolas,monospace}
-  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:13.5px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+        --mono:"Times New Roman",Times,serif;--serif:"Times New Roman",Times,serif}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 "Times New Roman",Times,serif}
+  button,input,select,textarea{font-family:"Times New Roman",Times,serif}
   header{display:flex;align-items:center;gap:14px;padding:10px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;
          background:linear-gradient(180deg,#0e141c,#0b0f14);z-index:5;flex-wrap:wrap}
   .brand{display:flex;align-items:center;gap:10px}
@@ -82,6 +83,23 @@
   .key.wide{width:96px} .key.on{background:#0c4a6e;border-color:var(--acc);color:#fff;transform:translateY(1px)}
   #kbcard.armed{border-color:#155e85;box-shadow:0 0 0 1px #155e8555 inset}
   .kbstat{font-family:var(--mono);font-size:12px;text-align:center;color:var(--mut)}
+  /* hazard detection panel */
+  #hzcard{border-color:#2a3542;background:linear-gradient(180deg,#0f1620,#121821)}
+  .hzhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+  .hzdec{font-size:26px;font-weight:700;letter-spacing:.08em;padding:4px 16px;border-radius:8px;border:2px solid var(--line2);color:var(--mut)}
+  .hzdec.hazard{color:#fff;background:#7f1d1d;border-color:var(--bad);box-shadow:0 0 18px #ef444466;animation:pulse 1.6s infinite}
+  .hzdec.normal{color:#06210f;background:var(--ok);border-color:var(--ok);box-shadow:0 0 14px #22c55e55}
+  @keyframes pulse{50%{box-shadow:0 0 30px #ef4444aa}}
+  .hzviews{display:grid;grid-template-columns:repeat(3,1fr);gap:8px} @media(max-width:1100px){.hzviews{grid-template-columns:1fr}}
+  .hzviews figure{margin:0;background:#000;border:1px solid var(--line);border-radius:8px;overflow:hidden;aspect-ratio:4/3;position:relative}
+  .hzviews img{width:100%;height:100%;object-fit:cover;display:block}
+  .hzviews .ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut)}
+  .hzcharts{display:grid;grid-template-columns:1.4fr 1fr;gap:10px;margin-top:10px} @media(max-width:1100px){.hzcharts{grid-template-columns:1fr}}
+  .chart{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .chart .t{color:var(--mut);font-size:13px;margin-bottom:4px} .chart canvas{width:100%;height:170px;display:block}
+  .tel{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
+  .tel .chart canvas{height:80px}
+  .cite{color:var(--mut);font-size:12.5px;margin:8px 0 0}
   footer{color:#4b5868;font-size:11px;text-align:center;padding:4px 0 18px;font-family:var(--mono)}
 </style>
 </head>
@@ -264,6 +282,33 @@
     <div class="mapwrap"><canvas id="mapcanvas"></canvas><div id="maphint" class="maphint">No saved map yet. Make one with "Start mapping".</div>
       <div id="mapbanner" class="mapbanner" style="display:none"></div></div>
     <div class="navbar"><span id="navstat">–</span><span id="cplist"></span></div>
+  </div>
+
+  <div class="card" id="hzcard">
+    <h2>Hazard detection · RGB-D</h2>
+    <div class="hzhead"><span class="hzdec" id="hzDec">WAITING</span><div id="hzInfo" style="flex:1;min-width:260px;color:var(--mut)">
+      Press 📸 <b>Burst here</b> at a checkpoint (30 photos, 3 positions ≈ 13 s). The laptop scores the burst and the result appears here.</div></div>
+    <div class="hzviews">
+      <figure><img id="hzRgb" alt=""><span class="ph" id="hzRgbNo">RGB · anomaly map</span></figure>
+      <figure><img id="hzDepth" alt=""><span class="ph">Depth</span></figure>
+      <figure><img id="hzCloud" alt=""><span class="ph">3D point cloud</span></figure>
+    </div>
+    <div class="hzcharts">
+      <div class="chart"><div class="t">Every frame of the burst: combined score <b style="color:#f87171">s</b>, classifier <b style="color:#93c5fd">p</b>, threshold τ (dashed)</div><canvas id="hzFrames"></canvas></div>
+      <div class="chart"><div class="t">Last inspections: share of frames above τ (bar &gt; 50 % = HAZARD)</div><canvas id="hzHist"></canvas></div>
+    </div>
+    <p class="cite">Decision: ResNet-18 colour + depth (HHA) features → logistic regression + k-NN checkpoint anomaly score → burst vote.
+      Where: SPADE anomaly map (Cohen &amp; Hoshen 2020) on RGB + HHA (Gupta et al. 2014); 3D box from the RGB-D point cloud above the RANSAC-fitted floor.</p>
+  </div>
+
+  <div class="card">
+    <h2>Telemetry</h2>
+    <div class="tel">
+      <div class="chart"><div class="t">Battery (V) <b id="tBat"></b></div><canvas id="tcBat"></canvas></div>
+      <div class="chart"><div class="t">Nearest lidar obstacle (m) <b id="tNear"></b></div><canvas id="tcNear"></canvas></div>
+      <div class="chart"><div class="t">Robot speed (m/s) <b id="tSpd"></b></div><canvas id="tcSpd"></canvas></div>
+      <div class="chart"><div class="t">Camera rate (Hz) <b id="tCam"></b></div><canvas id="tcCam"></canvas></div>
+    </div>
   </div>
 
   <div class="two">
@@ -632,7 +677,7 @@ const nm = (() => {
     // checkpoints
     (st.checkpoints || []).forEach((c, i) => {
       const [p, q] = toPx(c.x, c.y); g.fillStyle = '#f7dc6f'; g.beginPath(); g.arc(p, q, 9, 0, 7); g.fill();
-      g.fillStyle = '#000'; g.font = 'bold 10px system-ui'; g.textAlign = 'center'; g.fillText(i + 1, p, q + 3.5);
+      g.fillStyle = '#000'; g.font = 'bold 11px "Times New Roman"'; g.textAlign = 'center'; g.fillText(i + 1, p, q + 3.5);
     });
     // home
     if (st.home) {
@@ -787,6 +832,79 @@ const nm = (() => {
     ctl.update(); R.render(scene, cam); requestAnimationFrame(frame);
   }
   frame(); setInterval(update, 300);
+})();
+</script>
+<script>
+// ---------- Hazard detection panel + charts (results written by ml/live_hazard.py on the laptop) ----------
+(() => {
+  function setup(c) { const r = c.getBoundingClientRect(), d = devicePixelRatio || 1;
+    if (c.width !== Math.round(r.width * d)) { c.width = r.width * d; c.height = r.height * d; }
+    const g = c.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0); return [g, r.width, r.height]; }
+  const F = '"Times New Roman", Times, serif';
+  function lineChart(c, series, o = {}) {
+    const [g, W, H] = setup(c), L = 34, B = 20, T = 8, R = 8;
+    g.clearRect(0, 0, W, H);
+    const xs = series.flatMap(s => s.pts.map(p => p[0])), x0 = o.x0 ?? Math.min(...xs, 0), x1 = o.x1 ?? Math.max(...xs, 1);
+    const ys = series.flatMap(s => s.pts.map(p => p[1])), y0 = o.y0 ?? Math.min(...ys), y1 = o.y1 ?? Math.max(...ys, y0 + 1e-6);
+    const X = x => L + (x - x0) / ((x1 - x0) || 1) * (W - L - R), Y = y => H - B - (y - y0) / ((y1 - y0) || 1) * (H - B - T);
+    g.strokeStyle = '#1f2833'; g.lineWidth = 1; g.fillStyle = '#7d8a99'; g.font = `12px ${F}`;
+    for (let i = 0; i <= 4; i++) { const y = y0 + (y1 - y0) * i / 4, py = Y(y); g.beginPath(); g.moveTo(L, py); g.lineTo(W - R, py); g.stroke();
+      g.textAlign = 'right'; g.fillText(+y.toFixed(o.dp ?? 2), L - 4, py + 4); }
+    g.textAlign = 'center'; if (o.xlabel) g.fillText(o.xlabel, (L + W) / 2, H - 4);
+    if (o.hline !== undefined) { g.setLineDash([5, 4]); g.strokeStyle = '#fbbf24'; g.beginPath(); g.moveTo(L, Y(o.hline)); g.lineTo(W - R, Y(o.hline)); g.stroke(); g.setLineDash([]); }
+    for (const s of series) {
+      if (s.fill) { g.fillStyle = s.fill; g.beginPath(); s.pts.forEach(([x, y], i) => i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y)));
+        g.lineTo(X(s.pts[s.pts.length - 1][0]), Y(y0)); g.lineTo(X(s.pts[0][0]), Y(y0)); g.fill(); }
+      g.strokeStyle = s.color; g.lineWidth = s.w || 2; g.beginPath(); s.pts.forEach(([x, y], i) => i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y))); g.stroke();
+      if (s.dots) s.pts.forEach(([x, y], i) => { g.fillStyle = s.dots[i]; g.beginPath(); g.arc(X(x), Y(y), 3, 0, 7); g.fill(); });
+    }
+  }
+  function barChart(c, bars) {
+    const [g, W, H] = setup(c), B = 34, T = 10, L = 30;
+    g.clearRect(0, 0, W, H); g.font = `12px ${F}`; g.fillStyle = '#7d8a99'; g.textAlign = 'right';
+    for (const v of [0, 50, 100]) { const y = H - B - v / 100 * (H - B - T); g.fillText(v + '%', L - 4, y + 4); g.strokeStyle = v === 50 ? '#fbbf24' : '#1f2833';
+      g.setLineDash(v === 50 ? [5, 4] : []); g.beginPath(); g.moveTo(L, y); g.lineTo(W, y); g.stroke(); g.setLineDash([]); }
+    const n = Math.max(bars.length, 1), bw = (W - L) / n;
+    bars.forEach((b, i) => { const h = b.v * (H - B - T), x = L + i * bw + bw * 0.18, w = bw * 0.64;
+      const grd = g.createLinearGradient(0, H - B - h, 0, H - B); grd.addColorStop(0, b.hz ? '#f87171' : '#4ade80'); grd.addColorStop(1, b.hz ? '#7f1d1d' : '#14532d');
+      g.fillStyle = grd; g.fillRect(x, H - B - h, w, h); g.fillStyle = '#dbe3ec'; g.textAlign = 'center';
+      g.fillText(b.cp, x + w / 2, H - B + 14); g.fillStyle = '#7d8a99'; g.fillText(b.t, x + w / 2, H - B + 27); });
+  }
+  const cache = {}; let shown = '';
+  async function info(base) { if (!cache[base]) { try { cache[base] = await (await fetch(`/files/inspections/${base}.json`)).json(); } catch (e) { return null; } } return cache[base]; }
+  async function pollHazard() {
+    let rows = []; try { rows = await (await fetch('/api/inspections')).json(); } catch (e) { return; }
+    rows = Array.isArray(rows) ? rows : (rows.rows || []);
+    const hz = rows.filter(r => /_hazard_rgb\.jpg$/.test(r.file_rgb || ''));
+    const hist = [];
+    for (const r of hz.slice(0, 8).reverse()) { const j = await info(r.file_rgb.replace(/_rgb\.jpg$/, '')); if (j) hist.push({cp: j.checkpoint, v: j.share, hz: j.decision === 'hazard', t: j.time.slice(11, 16)}); }
+    barChart($('hzHist'), hist);
+    if (!hz.length) return;
+    const base = hz[0].file_rgb.replace(/_rgb\.jpg$/, ''), j = await info(base);
+    if (!j || shown === base) return;
+    shown = base;
+    for (const [id, k] of [['hzRgb', 'rgb'], ['hzDepth', 'depth'], ['hzCloud', 'cloud']]) { $(id).src = `/files/inspections/${base}_${k}.jpg`; $(id).nextElementSibling.style.display = 'none'; }
+    const d = $('hzDec'); d.className = 'hzdec ' + j.decision; d.textContent = `${j.checkpoint} · ${j.decision.toUpperCase()}`;
+    const ob = j.object ? ` · object ${j.object.size_m.map(v => v.toFixed(2)).join(' × ')} m at ${j.object.dist_m.toFixed(2)} m` : '';
+    $('hzInfo').innerHTML = `<b style="color:var(--txt)">${j.n_flagged} of ${j.n} frames</b> above τ = ${j.threshold.toFixed(2)} over ${j.duration_s.toFixed(0)} s` +
+      ` · <b style="color:var(--txt)">${j.persistence}</b>${ob}<br>median classifier ${j.classifier_median.toFixed(2)} · floor fit pitch ${j.floor.pitch_deg}°, camera ${j.floor.height_m} m · ${j.time.slice(11)}`;
+    const fr = j.frames || [];
+    lineChart($('hzFrames'), [
+      {pts: fr.map(f => [f.t, f.s]), color: '#f87171', w: 2.5, fill: '#ef444422', dots: fr.map(f => f.hz ? '#ef4444' : '#22c55e')},
+      {pts: fr.map(f => [f.t, f.p]), color: '#93c5fd', w: 1.5}], {y0: 0, y1: 1, hline: j.threshold, xlabel: 'time in burst (s)'});
+  }
+  pollHazard(); setInterval(pollHazard, 2000);
+  // telemetry: last 2 minutes of /api/status, sampled every second
+  const tel = {bat: [], near: [], spd: [], cam: []}; let t0 = Date.now();
+  setInterval(() => {
+    if (typeof st === 'undefined' || !st.sensors) return;
+    const s = st.sensors, r = st.rates || {}, t = (Date.now() - t0) / 1000, o = s.odom || {};
+    const push = (k, v) => { if (v === undefined || v === null || isNaN(v)) return; tel[k].push([t, +v]); while (tel[k].length && tel[k][0][0] < t - 120) tel[k].shift(); };
+    push('bat', (s.battery || {}).v); push('near', (s.scan || {}).nearest); push('spd', Math.hypot(o.vx || 0, o.vy || 0)); push('cam', r['/depth_cam/rgb/image_raw']);
+    const draw = (k, id, lab, col, dp) => { const p = tel[k]; $(lab).textContent = p.length ? p[p.length - 1][1].toFixed(dp) : '–';
+      if (p.length > 1) lineChart($(id), [{pts: p, color: col, w: 2, fill: col + '22'}], {x0: t - 120, x1: t, dp}); };
+    draw('bat', 'tcBat', 'tBat', '#22c55e', 2); draw('near', 'tcNear', 'tNear', '#f87171', 2); draw('spd', 'tcSpd', 'tSpd', '#38bdf8', 2); draw('cam', 'tcCam', 'tCam', '#a78bfa', 1);
+  }, 1000);
 })();
 </script>
 <script>
