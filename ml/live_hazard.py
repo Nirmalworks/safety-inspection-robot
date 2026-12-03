@@ -114,12 +114,15 @@ def main():
     ap.add_argument('--min-frames', type=int, default=5)
     ap.add_argument('--say', action='store_true', help='speak the result (macOS)')
     ap.add_argument('--from-start', action='store_true', help='also score bursts already on the robot')
+    ap.add_argument('--fusion', help='fusion model from ml/fusion.py --save (decision = OSHA pathway + CNN)')
     ap.add_argument('--bank', help='patch_bank.npz from ml/where.py build (default: next to the model)')
     a = ap.parse_args()
     from where import Net, load_bank
     NET[0] = Net()
     BANK[0] = load_bank(a.bank or os.path.join(os.path.dirname(os.path.abspath(a.model)), 'patch_bank.npz'))
     THR[0] = float(pickle.load(open(a.model, 'rb'))['threshold'])
+    if a.fusion:
+        FUSION[0] = pickle.load(open(a.fusion, 'rb'))
     rb = Robot(a.robot, a.data)
     index = f'{a.data}/dataset/index.csv'
 
@@ -167,35 +170,70 @@ def process(rb, a, tag, rs):
         print('predict.py failed:', p.stderr[-800:], flush=True)
         return
     preds = list(csv.DictReader(open(out)))
-    share = float(np.mean([int(x['pred']) for x in preds]))
+    from pathway import analyze, label_text, name_blobs, render
+    from showcase import rgb_panel
+    from hazard_viz import persons
+    from cutpaste import RGB_OFFSET
+    sys.path.insert(0, os.path.join(HERE, '..', 'src', 'ame505_bringup'))
+    from ame505_bringup.keep_clear import check, load_config
+    cfg = load_config(os.path.join(HERE, '..', 'src', 'ame505_bringup', 'config', 'inspection.yaml'))
+    # 1. per frame: OSHA pathway geometry (+ depth rule) and the CNN scores
+    feats, pw = [], []
+    for x in preds:
+        d = cv2.imread(x['file_rgb'].replace('_rgb.png', '_depth.png'), cv2.IMREAD_UNCHANGED)
+        ppl = persons(cv2.imread(x['file_rgb']))
+        res = analyze(d, [(x0 - RGB_OFFSET[0], y0 - RGB_OFFSET[1], x1 - RGB_OFFSET[0], y1 - RGB_OFFSET[1]) for x0, y0, x1, y1, _ in ppl])
+        fl = res['floor']
+        rule = check(d, cfg.get('zone') or {}, {'pitch_deg': fl['pitch_deg'], 'height': fl['height_m']}, cfg.get('min_area_m2', 0.01))
+        feats.append([float(res['hazard']), res['free_width_m'], res['area_m2'], float(rule['hazard']),
+                      float(x['classifier']), float(x['confidence'])])
+        pw.append(res)
+    # 2. decision per frame: fusion model if given, else the CNN + anomaly model; burst = majority vote
+    if FUSION[0] is not None:
+        score = FUSION[0]['model'].predict_proba(np.asarray(feats))[:, 1]
+        thr, by = 0.5, 'fusion: OSHA pathway geometry + CNN scores (logistic regression)'
+    else:
+        score = np.array([float(x['confidence']) for x in preds])
+        thr, by = THR[0], 'CNN + checkpoint anomaly score'
+    hz = score >= thr
+    share = float(np.mean(hz))
     decision = 'hazard' if share > 0.5 else 'normal'
     clf = float(np.median([float(x['classifier']) for x in preds]))
-    banner(f'{cp}: {decision.upper()}  ({100 * share:.0f} % of {len(preds)} frames, classifier {clf:.2f})',
-           decision == 'hazard')
-    # per-frame scores over time (for the dashboard graphs)
+    fw = float(np.median([r['free_width_m'] for r in pw]))
+    banner(f'{cp}: {decision.upper()}  ({100 * share:.0f} % of {len(preds)} frames · free width {fw:.2f} m)', decision == 'hazard')
     stamp_of = {os.path.basename(r['file_rgb']): float(r['stamp'] or 0) for r in rs}
     t_first = min(stamp_of.values()) if stamp_of else 0
     frames = sorted(({'t': round(stamp_of.get(os.path.basename(x['file_rgb']), 0) - t_first, 2),
-                      'p': float(x['classifier']), 'a': float(x['anomaly']), 's': float(x['confidence']),
-                      'hz': int(x['pred'])} for x in preds), key=lambda f: f['t'])
-    n_flag = sum(f['hz'] for f in frames)
+                      'p': float(x['classifier']), 'a': float(x['anomaly']), 's': float(sc), 'hz': int(h)}
+                     for x, sc, h in zip(preds, score, hz)), key=lambda f: f['t'])
+    n_flag = int(hz.sum())
     persistence = ('stationary: present in almost every frame' if share > 0.8 else
                    'mostly present' if share > 0.5 else
                    'transient: seen in a few frames only (moving?)' if share > 0.1 else 'nothing unusual')
-    # representative frame: highest combined score (hazard) or the middle one (normal)
-    if decision == 'hazard':
-        rgb_path, s_best = pick_frame(NET[0], BANK[0], [(x['file_rgb'], float(x['confidence'])) for x in preds if int(x['pred'])])
-    else:
-        rgb_path, s_best = preds[len(preds) // 2]['file_rgb'], float(preds[len(preds) // 2]['confidence'])
-    imgs, geo = make_assets(NET[0], BANK[0], rgb_path, rgb_path.replace('_rgb.png', '_depth.png'), decision, cp,
-                            s_best, share, len(preds))
+    # 3. views from the straight photo (all photos of a positions=1 burst are straight; take the middle one)
+    mid = len(preds) // 2
+    rgb_path = preds[mid]['file_rgb']
+    bgr = cv2.imread(rgb_path)
+    depth = cv2.imread(rgb_path.replace('_rgb.png', '_depth.png'), cv2.IMREAD_UNCHANGED)
+    ppl = persons(bgr)
+    res = pw[mid]
+    names = name_blobs(bgr, res['blobs']) if decision == 'hazard' else []
+    dimg, cimg = render(bgr, depth, res, ppl, names)
+    imgs = {'rgb': rgb_panel(bgr, ppl, names, decision == 'hazard'), 'depth': dimg, 'cloud': cimg}
+    near = [r['nearest_m'] for r in pw if r['nearest_m']]
+    tall = max([b['height_m'] for b in res['blobs']] or [0])
     stamp = time.strftime('%H%M%S')
     base = f'{time.strftime("%Y%m%d")}/{stamp}_{cp}_hazard'
     info = {'checkpoint': cp, 'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'decision': decision, 'share': round(share, 3),
-            'n': len(preds), 'n_flagged': n_flag, 'threshold': THR[0], 'duration_s': frames[-1]['t'] if frames else 0,
-            'classifier_median': round(clf, 3), 'persistence': persistence, 'frames': frames, **geo,
-            'model': 'ResNet-18 RGB+HHA features -> logistic regression + kNN anomaly (percentile average), burst vote',
-            'where': 'SPADE (Cohen & Hoshen 2020) on RGB + HHA; 3D box from the RGB-D point cloud above the fitted floor'}
+            'n': len(preds), 'n_flagged': n_flag, 'threshold': float(thr), 'duration_s': frames[-1]['t'] if frames else 0,
+            'classifier_median': round(clf, 3), 'persistence': persistence, 'frames': frames,
+            'object': ({'size_m': [round(res['area_m2'], 2), 0.0, round(tall, 2)], 'dist_m': float(np.median(near))}
+                       if near and decision == 'hazard' else None),
+            'floor': {'pitch_deg': round(res['floor']['pitch_deg'], 1), 'height_m': round(res['floor']['height_m'], 3)},
+            'free_width_m': round(fw, 2), 'osha_min_m': 0.71, 'names': [label_text(n) for n in names],
+            'path_blocked_frames': int(sum(r['hazard'] for r in pw)), 'decided_by': by,
+            'where': 'OSHA pathway in the RGB-D point cloud (floor fit, low band, walls removed); names: CLIP zero-shot'}
+    geo = info
     for k, im in imgs.items():
         cv2.imwrite(os.path.join(dest, f'view_{k}.jpg'), im, [cv2.IMWRITE_JPEG_QUALITY, 88])
     json.dump(info, open(os.path.join(dest, 'result.json'), 'w'))
@@ -214,7 +252,7 @@ def process(rb, a, tag, rs):
         subprocess.run(['say', f'{cp.replace("_", " ")}: {decision}'])
 
 
-NET, BANK, THR = [None], [None], [None]
+NET, BANK, THR, FUSION = [None], [None], [None], [None]
 
 
 if __name__ == '__main__':
