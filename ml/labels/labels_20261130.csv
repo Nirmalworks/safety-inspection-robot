@@ -1,0 +1,45 @@
+id,checkpoint,burst,frames,my_label,what_i_see,label,model,pct_frames_hazard,classifier_median,classifier_only
+0,cp_01,unlabeled_none_204616,10,normal,"lab, nothing new in the aisle",normal,hazard,100,0.545,hazard
+1,cp_01,unlabeled_none_204752,30,normal,"lab, nothing new",normal,hazard,100,0.394,normal
+2,cp_01,unlabeled_none_204812,30,normal,chairs at the bench,hazard,hazard,100,0.936,hazard
+3,cp_01,unlabeled_none_204834,30,normal,cabinet wall close,normal,hazard,100,0.85,hazard
+4,cp_01,unlabeled_none_204925,30,normal,chairs,hazard,normal,3,0.016,normal
+5,cp_01,unlabeled_none_204950,30,hazard,white box by the cabinet,hazard,hazard,100,0.812,hazard
+6,cp_01,unlabeled_none_205012,30,normal,chair at the bench,normal,hazard,100,0.132,normal
+7,cp_01,unlabeled_none_205118,30,normal,seated person,normal,hazard,100,0.456,normal
+8,cp_01,unlabeled_none_205139,30,hazard,backpack on the floor,hazard,hazard,100,0.956,hazard
+9,cp_01,unlabeled_none_205202,30,normal,chairs at the bench,normal,hazard,100,0.312,normal
+10,cp_01,unlabeled_none_205321,30,hazard?,door open to the hallway + leaning panel,normal,normal,0,0.016,normal
+11,cp_01,unlabeled_none_205343,30,hazard,leaning panel by the door,hazard,hazard,100,0.263,normal
+12,cp_01,unlabeled_none_205404,30,hazard,wire cart by the red door,hazard,hazard,100,0.557,hazard
+13,cp_01,unlabeled_none_205501,30,hazard,trash can in the aisle (+ people),normal,hazard,100,0.998,hazard
+14,cp_01,unlabeled_none_205524,30,hazard,trash can in the aisle (+ people),hazard,hazard,100,0.99,hazard
+15,cp_01,unlabeled_none_205545,30,hazard,toolbox on the floor (+ person),normal,hazard,100,0.996,hazard
+16,cp_01,unlabeled_none_205637,30,normal,seated person,normal,hazard,97,0.099,normal
+17,cp_01,unlabeled_none_210717,30,hazard,backpack on the floor,hazard,hazard,100,0.974,hazard
+18,cp_01,unlabeled_none_210739,6,hazard,backpack on the floor,hazard,hazard,100,0.541,hazard
+19,cp_01,unlabeled_none_210749,30,hazard,backpack on the floor,hazard,hazard,100,0.244,normal
+20,cp_01,unlabeled_none_210817,30,hazard,backpack on the floor,normal,hazard,100,0.99,hazard
+21,cp_02,unlabeled_none_210915,30,hazard,cardboard tube in the aisle,hazard,normal,37,0.124,normal
+22,cp_02,unlabeled_none_210937,30,hazard,cardboard tube in the aisle,hazard,hazard,73,0.054,normal
+23,cp_02,unlabeled_none_211000,30,hazard,cardboard tube in the aisle,hazard,hazard,100,0.809,hazard
+24,cp_03,unlabeled_none_211109,30,normal,people and chairs,hazard,hazard,97,0.346,normal
+25,cp_03,unlabeled_none_211133,30,normal,people and chairs,hazard,hazard,100,0.346,normal
+26,cp_03,unlabeled_none_211156,30,hazard,backpack on the floor,hazard,hazard,100,0.986,hazard
+27,cp_04,unlabeled_none_211332,30,hazard,trash can + backpack,hazard,hazard,100,1.0,hazard
+28,cp_04,unlabeled_none_211356,30,hazard,trash can + leaning panel,hazard,hazard,100,1.0,hazard
+29,cp_04,unlabeled_none_211420,30,hazard,trash can + bag by the door,hazard,hazard,100,0.992,hazard
+30,cp_04,unlabeled_none_211516,5,normal,person and chairs,hazard,hazard,100,0.96,hazard
+31,cp_05,unlabeled_none_211525,30,normal?,"person, trash can far away",normal,hazard,100,0.697,hazard
+32,cp_06,unlabeled_none_211617,30,normal,chair at the bench,hazard,normal,0,0.008,normal
+33,cp_07,unlabeled_none_211655,30,hazard,boot + tote bag at the hallway door,hazard,hazard,100,0.998,hazard
+34,cp_07,unlabeled_none_211718,30,hazard,boot by the door,hazard,hazard,100,0.616,hazard
+35,cp_07,unlabeled_none_211742,30,hazard,tote bag at the door,hazard,hazard,100,1.0,hazard
+36,cp_08,unlabeled_none_211837,30,hazard,jackets on the floor,hazard,hazard,100,0.303,normal
+37,cp_08,unlabeled_none_211908,12,hazard,jackets on the floor,hazard,hazard,100,0.803,hazard
+38,cp_08,unlabeled_none_211932,30,hazard,jackets on the floor,hazard,hazard,100,0.587,hazard
+39,cp_08,unlabeled_none_211956,30,hazard,jackets on the floor,hazard,hazard,100,0.203,normal
+40,cp_09,unlabeled_none_212048,30,normal?,"chairs, broom far away",hazard,normal,27,0.026,normal
+41,cp_10,unlabeled_none_212136,30,hazard,bucket + wooden crate at the exit,hazard,hazard,100,0.892,hazard
+42,cp_10,unlabeled_none_212158,30,hazard,wooden crate at the exit,hazard,hazard,100,0.884,hazard
+43,cp_10,unlabeled_none_212220,30,hazard,bucket + mop + crate,hazard,hazard,100,1.0,hazard
