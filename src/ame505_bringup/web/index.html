@@ -296,16 +296,17 @@
     <div class="hzhead"><span class="hzdec" id="hzDec">WAITING</span><div id="hzInfo" style="flex:1;min-width:260px;color:var(--mut)">
       Press 📸 <b>Burst here</b> at a checkpoint (30 photos, 3 positions ≈ 13 s). The laptop scores the burst and the result appears here.</div></div>
     <div class="hzviews">
-      <figure><img id="hzRgb" alt=""><span class="ph" id="hzRgbNo">RGB · anomaly map</span></figure>
+      <figure><img id="hzRgb" alt=""><span class="ph" id="hzRgbNo">RGB · named objects</span></figure>
       <figure><img id="hzDepth" alt=""><span class="ph">Depth</span></figure>
       <figure><img id="hzCloud" alt=""><span class="ph">3D point cloud</span></figure>
     </div>
     <div class="hzcharts">
-      <div class="chart"><div class="t">Every frame of the burst: combined score <b style="color:#f87171">s</b>, classifier <b style="color:#93c5fd">p</b>, threshold τ (dashed)</div><canvas id="hzFrames"></canvas></div>
+      <div class="chart"><div class="t">Every frame of the burst: decision score <b style="color:#f87171">s</b> (fusion), CNN classifier <b style="color:#93c5fd">p</b>, threshold (dashed)</div><canvas id="hzFrames"></canvas></div>
       <div class="chart"><div class="t">Last inspections: share of frames above τ (bar &gt; 50 % = HAZARD)</div><canvas id="hzHist"></canvas></div>
     </div>
-    <p class="cite">Decision: ResNet-18 colour + depth (HHA) features → logistic regression + k-NN checkpoint anomaly score → burst vote.
-      Where: SPADE anomaly map (Cohen &amp; Hoshen 2020) on RGB + HHA (Gupta et al. 2014); 3D box from the RGB-D point cloud above the RANSAC-fitted floor.</p>
+    <p class="cite">Decision: fusion (logistic regression) of the OSHA pathway check (RGB-D point cloud → RANSAC floor → low-level path box →
+      can a person still pass ≥ 0.71 m, 29 CFR 1910.37) and the CNN scores (ResNet-18 colour + HHA depth, classifier + checkpoint anomaly) → burst vote.
+      Names: CLIP zero-shot (Radford et al. 2021), not trained on our objects. People: COCO YOLO, counted as normal.</p>
   </div>
 
   <div class="card">
@@ -906,9 +907,13 @@ const nm = (() => {
     shown = base;
     for (const [id, k] of [['hzRgb', 'rgb'], ['hzDepth', 'depth'], ['hzCloud', 'cloud']]) { $(id).src = `/files/inspections/${base}_${k}.jpg`; $(id).nextElementSibling.style.display = 'none'; }
     const d = $('hzDec'); d.className = 'hzdec ' + j.decision; d.textContent = `${j.checkpoint} · ${j.decision.toUpperCase()}`;
-    const ob = j.object ? ` · object ${j.object.size_m.map(v => v.toFixed(2)).join(' × ')} m at ${j.object.dist_m.toFixed(2)} m` : '';
+    const ob = j.free_width_m != null
+      ? ` · free walking width <b style="color:${j.free_width_m < (j.osha_min_m || 0.71) ? 'var(--bad)' : 'var(--ok)'}">${j.free_width_m.toFixed(2)} m</b> (OSHA min ${(j.osha_min_m || 0.71).toFixed(2)} m)` +
+        (j.object ? ` · nearest ${j.object.dist_m.toFixed(2)} m` : '') +
+        ((j.names || []).length ? `<br><b style="color:#fcd34d">${j.names.join(' · ')}</b> <span style="color:var(--mut)">(names: CLIP zero-shot)</span>` : '')
+      : (j.object ? ` · object ${j.object.size_m.map(v => v.toFixed(2)).join(' × ')} m at ${j.object.dist_m.toFixed(2)} m` : '');
     $('hzInfo').innerHTML = `<b style="color:var(--txt)">${j.n_flagged} of ${j.n} frames</b> above τ = ${j.threshold.toFixed(2)} over ${j.duration_s.toFixed(0)} s` +
-      ` · <b style="color:var(--txt)">${j.persistence}</b>${ob}<br>median classifier ${j.classifier_median.toFixed(2)} · floor fit pitch ${j.floor.pitch_deg}°, camera ${j.floor.height_m} m · ${j.time.slice(11)}`;
+      ` · <b style="color:var(--txt)">${j.persistence}</b>${ob}<br>${j.decided_by ? 'decided by ' + j.decided_by + ' · ' : ''}median classifier ${j.classifier_median.toFixed(2)} · floor fit pitch ${j.floor.pitch_deg}°, camera ${j.floor.height_m} m · ${j.time.slice(11)}`;
     const fr = j.frames || [];
     lineChart($('hzFrames'), [
       {pts: fr.map(f => [f.t, f.s]), color: '#f87171', w: 2.5, fill: '#ef444422', dots: fr.map(f => f.hz ? '#ef4444' : '#22c55e')},

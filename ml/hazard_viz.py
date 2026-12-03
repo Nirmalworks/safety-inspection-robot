@@ -122,6 +122,35 @@ def depth_view(depth, box_d, dist, decision):
     return _text(img, items)
 
 
+def paper_depth(depth, size=(640, 480), max_m=5.0, fill_px=6):
+    """Depth as shown in depth-estimation papers (e.g. Monodepth2, Godard et al., ICCV 2019): inverse depth
+    (disparity) normalised to its 95th percentile, perceptually uniform 'magma' colour map (near = bright,
+    far = dark). Small holes are filled from their neighbours; large holes (no reading) stay black.
+    -> (BGR image of `size`, boolean mask of pixels that have depth, at `size`)"""
+    d = depth.astype(np.float32) / 1000.0
+    valid = (d > 0.15) & (d < max_m)
+    disp = np.zeros(d.shape, np.float32)
+    disp[valid] = 1.0 / d[valid]
+    if valid.any():
+        lo, hi = 1.0 / max_m, np.percentile(disp[valid], 95)
+        disp = np.clip((disp - lo) / max(hi - lo, 1e-6), 0, 1)
+    img8 = (disp * 254 + 1).astype(np.uint8)
+    img8[~valid] = 0
+    holes = (~valid).astype(np.uint8)
+    near = cv2.distanceTransform(holes, cv2.DIST_L2, 3) <= fill_px
+    filled = cv2.inpaint(img8, holes, 3, cv2.INPAINT_TELEA)
+    have = valid | (near & (holes > 0))
+    img8 = cv2.medianBlur(np.where(have, filled, 0).astype(np.uint8), 3)
+    big = cv2.resize(img8, size, interpolation=cv2.INTER_CUBIC)
+    have_big = cv2.resize(have.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+    col = cv2.applyColorMap(big, cv2.COLORMAP_MAGMA)
+    col[~have_big] = (0, 0, 0)
+    return col, have_big
+
+
+realsense_depth = paper_depth          # older name
+
+
 def _project(P, cam):
     """P: N x 3 (x right, y forward, z up) -> pixel coords and view depth."""
     yaw, elev, target, dist, f = cam
