@@ -5,7 +5,7 @@ checkpoints, and checks each one for three safety hazards: **blocked exit**, **o
 walkway**, and **open door**. Each checkpoint result is logged with an annotated RGB-D image and
 shown on a web dashboard so that facilities staff can review flagged locations.
 
-Course project for AME 505 *Machine Learning for Engineering Applications* (USC, Fall 2026), Group 5.
+Course project for AME 505 *Machine Learning for Engineering Applications* (USC, Fall 2026).
 
 ## System overview
 
