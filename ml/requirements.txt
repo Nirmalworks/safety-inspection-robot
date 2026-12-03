@@ -1,0 +1,11 @@
+# Offline hazard-detection tools (laptop). Tested with Python 3.13 on macOS (Apple M4).
+numpy>=1.24
+opencv-python-headless>=4.8
+pyyaml>=6.0
+scikit-learn>=1.3
+torch>=2.1
+torchvision>=0.16
+ultralytics>=8.3      # COCO YOLO: people removal, object names
+certifi               # model downloads behind macOS Python SSL
+pytest                # python3 -m pytest ml/
+# optional, for zero-shot object names in ml/pathway.py: pip install git+https://github.com/openai/CLIP
