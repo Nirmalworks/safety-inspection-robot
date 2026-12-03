@@ -19,10 +19,19 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
-from nav2_common.launch import ReplaceString
 
 from ame505_bringup.paths import hiwonder_pkg
 
+
+
+def sim_start():
+    """AME505_SIM_START="x,y,yaw": where the simulated robot really is (default: the map origin),
+    e.g. to test that navigation finds it with the lidar when it doesn't start at home."""
+    v = os.environ.get('AME505_SIM_START', '')
+    if not v:
+        return {}
+    x, y, yaw = (float(t) for t in v.split(','))
+    return {'start_x': x, 'start_y': y, 'start_yaw': yaw}
 
 def include(pkg_path, rel, args=None, condition=None):
     return IncludeLaunchDescription(
@@ -53,9 +62,39 @@ def lidar(peripherals):
     ]
 
 
+def sim_description(desc, me):
+    """AME505_SIM=1 (scripts/sim_env.sh): sim_robot replaces drivers, lidar, EKF and camera."""
+    robot_description = ParameterValue(
+        Command(['xacro ', os.path.join(desc, 'urdf', 'jetauto.xacro')]), value_type=str)
+    return LaunchDescription([
+        DeclareLaunchArgument('use_camera', default_value='false'),      # accepted, not simulated
+        DeclareLaunchArgument('use_teleop', default_value='true'),
+        DeclareLaunchArgument('use_rviz', default_value='false'),
+        DeclareLaunchArgument('sim_world',   # $AME505_SIM_WORLD: simulate a real map, e.g. through the dashboard
+                              default_value=os.environ.get('AME505_SIM_WORLD',
+                                                           os.path.join(me, 'sim', 'sim_hall_world.yaml'))),
+        DeclareLaunchArgument('sim_people', default_value='',
+                              description="'' = nobody, 'default' = <world>_people.yaml, or a yaml path"),
+        Node(package='robot_state_publisher', executable='robot_state_publisher',
+             name='robot_state_publisher', output='screen',
+             parameters=[{'robot_description': robot_description}]),
+        Node(package='joint_state_publisher', executable='joint_state_publisher',
+             name='joint_state_publisher', parameters=[{'rate': 5.0}]),
+        Node(package='ame505_bringup', executable='sim_robot', name='sim_robot', output='screen',
+             parameters=[{'world': LaunchConfiguration('sim_world'),
+                          'people': LaunchConfiguration('sim_people'), **sim_start()}]),
+        include(me, 'launch/teleop.launch.py', condition=IfCondition(LaunchConfiguration('use_teleop'))),
+        Node(package='rviz2', executable='rviz2', name='rviz2', output='screen',
+             arguments=['-d', os.path.join(me, 'rviz', 'robot.rviz')],
+             condition=IfCondition(LaunchConfiguration('use_rviz'))),
+    ])
+
+
 def generate_launch_description():
     desc = get_package_share_directory('ame505_description')
     me = get_package_share_directory('ame505_bringup')
+    if os.environ.get('AME505_SIM'):
+        return sim_description(desc, me)
     peripherals = hiwonder_pkg('peripherals')
     controller = hiwonder_pkg('controller')
     robot_controller = hiwonder_pkg('ros_robot_controller')
@@ -95,9 +134,12 @@ def generate_launch_description():
         include(peripherals, 'launch/imu_filter.launch.py'),
         Node(package='robot_localization', executable='ekf_node', name='ekf_filter_node',
              output='screen',
-             parameters=[ReplaceString(source_file=os.path.join(controller, 'config/ekf.yaml'),
-                                       replacements={'namespace/': ''})],
+             # project EKF config: 15 Hz (30 Hz overran on the Nano), no unused rf2o input
+             parameters=[os.path.join(get_package_share_directory('ame505_bringup'), 'config', 'ekf.yaml')],
              remappings=[('odometry/filtered', 'odom'), ('cmd_vel', 'controller/cmd_vel')]),
+        # the motor driver holds the last command forever: stop the wheels when commands stop
+        Node(package='ame505_bringup', executable='cmd_vel_watchdog', name='cmd_vel_watchdog',
+             output='screen', respawn=True),
         include(servo, 'launch/servo_controller.launch.py', {'base_frame': 'base_footprint'}),
         include(controller, 'launch/init_pose.launch.py',
                 {'namespace': '', 'use_namespace': 'false', 'action_name': 'horizontal'}),

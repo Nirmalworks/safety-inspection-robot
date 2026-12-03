@@ -1,0 +1,47 @@
+{
+  "v": 5,
+  "attachments": {},
+  "cover": "problem",
+  "createdOnFiles": {
+    "at": "2026-11-26T17:20:00-08:00",
+    "v": 1
+  },
+  "designSystems": [],
+  "faces": {},
+  "format": {
+    "shared": [
+      "project/deck.css"
+    ],
+    "v": 1
+  },
+  "lists": "css",
+  "order": [
+    "problem",
+    "model",
+    "results",
+    "results2",
+    "results3",
+    "results4",
+    "results5",
+    "results6",
+    "results7",
+    "results8",
+    "results9",
+    "robot",
+    "scoreboard",
+    "scoreboard2",
+    "limits",
+    "demo"
+  ],
+  "sections": {
+    "backup": {
+      "description": "Backup for the demonstration and questions: demo cases and the scoreboard.",
+      "start": "demo"
+    },
+    "talk": {
+      "description": "The navigation-map segment of the team talk, about three minutes: why the patrol needs it, data and model, results and limits, and the live robot test.",
+      "start": "problem"
+    }
+  },
+  "title": "Navigation Map Segment"
+}

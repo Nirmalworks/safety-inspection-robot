@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the AME 505 dashboard: http://localhost:8505  (laptop: http://<robot-ip>:8505)
+# Start the Safety Inspection Robot dashboard: http://localhost:8505  (laptop: http://<robot-ip>:8505)
 #   ./dashboard.sh          start (or tell you it's already running)
 #   ./dashboard.sh restart  stop the running dashboard and start a fresh one
 source "$(dirname "$0")/env.sh"
@@ -13,7 +13,9 @@ if [ "$1" = restart ] && [ -n "$(running_pid)" ]; then
   pkill -INT -f "lib/ame505_bringup/dashboard"
   for i in $(seq 15); do [ -z "$(running_pid)" ] && break; sleep 1; done
   # rclpy/Flask sometimes ignore Ctrl+C: escalate so the port is really free
-  [ -n "$(running_pid)" ] && pkill -TERM -f "lib/ame505_bringup/dashboard" && sleep 3
+  # (on TERM the dashboard first stops its running launch, which can take ~40 s on the Nano)
+  [ -n "$(running_pid)" ] && pkill -TERM -f "lib/ame505_bringup/dashboard"
+  for i in $(seq 45); do [ -z "$(running_pid)" ] && break; sleep 1; done
   [ -n "$(running_pid)" ] && pkill -KILL -f "lib/ame505_bringup/dashboard" && sleep 1
   ros2 run ame505_bringup motor_stop >/dev/null 2>&1 || true
 fi

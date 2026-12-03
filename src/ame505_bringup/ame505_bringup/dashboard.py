@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AME 505 robot dashboard: live sensors + camera, one-click mapping / save / 3D viewer.
+"""Safety Inspection Robot dashboard: live sensors + camera, one-click mapping / save / 3D viewer.
 
     ros2 run ame505_bringup dashboard            # then open http://localhost:8505
     (from a laptop on the same Wi-Fi: http://<robot-ip>:8505)
@@ -9,7 +9,9 @@ command. Default pipeline is 2D: slam_toolbox mapping (maps_2d/<map>.pgm/.yaml) 
 map_server + AMCL lidar localization for Nav2. Legacy RTAB-Map 3D maps (maps/<map>.db)
 still work when no 2D map of that name exists. It listens to topics read-only, except E-STOP (zero velocity) and saving maps.
 """
+import base64
 import collections
+import csv
 import glob
 import json
 import math
@@ -17,6 +19,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -26,11 +29,13 @@ import rclpy
 from ament_index_python.packages import get_package_share_directory
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 import yaml
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.msg import ParticleCloud
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.action import ActionClient
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformListener
@@ -40,13 +45,16 @@ from sensor_msgs.msg import Image, Imu, Joy, LaserScan, PointCloud2
 from std_msgs.msg import String, UInt16
 from std_srvs.srv import Empty, Trigger
 
+from ame505_bringup import burst
 from ame505_bringup.motor_stop import board_stop
 from ame505_bringup.paths import checkpoints_file, data_dir, map_db, map_yaml
 from ame505_bringup.reconstruct_3d import mat_uncompress
 from ame505_bringup.save_3d_map import write_ply
+from ame505_bringup.traces import Traces
 
 PORT = int(os.environ.get('AME505_DASHBOARD_PORT', '8505'))
 WEB = os.path.join(get_package_share_directory('ame505_bringup'), 'web')
+DESC = get_package_share_directory('ame505_description')
 LIDAR_YAW = math.pi   # lidar_frame_joint rpy="0 0 pi" in ame505_description/urdf/lidar_a1.urdf.xacro
 NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
 BUTTONS = ['A', 'B', 'X', 'Y', 'Back', 'Xbox', 'Start', 'LS', 'RS', 'LB', 'RB',
@@ -56,13 +64,16 @@ BUTTONS = ['A', 'B', 'X', 'Y', 'Back', 'Xbox', 'Start', 'LS', 'RS', 'LB', 'RB',
 class Rate:
     def __init__(self):
         self.t = collections.deque(maxlen=60)
+        self.lock = threading.Lock()   # ROS callbacks tick while Flask reads ("deque mutated" errors)
 
     def tick(self):
-        self.t.append(time.time())
+        with self.lock:
+            self.t.append(time.time())
 
     def hz(self):
         now = time.time()
-        recent = [x for x in self.t if now - x < 3.0]
+        with self.lock:
+            recent = [x for x in self.t if now - x < 3.0]
         if len(recent) < 2:
             return 0.0
         return round((len(recent) - 1) / max(recent[-1] - recent[0], 1e-3), 1)
@@ -75,43 +86,59 @@ class Sensors(Node):
         self.rate = collections.defaultdict(Rate)
         self.v = {}
         self.scan_pts = []
-        self.jpeg = {'rgb': None, 'depth': None}
-        self.frame_id = {'rgb': 0, 'depth': 0}
+        self.jpeg = {'rgb': None, 'depth': None, 'yolo': None}
+        self.frame_id = {'rgb': 0, 'depth': 0, 'yolo': 0}
         sd = qos_profile_sensor_data
-        self.create_subscription(LaserScan, '/scan', self.on_scan, sd)
-        self.create_subscription(Image, '/depth_cam/rgb/image_raw', self.on_rgb, sd)
-        self.create_subscription(Image, '/depth_cam/depth/image_raw', self.on_depth, sd)
-        self.create_subscription(Odometry, '/odom', self.on_odom, sd)
-        self.create_subscription(Imu, '/imu', self.on_imu, sd)
-        self.create_subscription(Joy, '/joy', self.on_joy, 10)
-        self.create_subscription(UInt16, '/ros_robot_controller/battery', self.on_batt, 10)
-        self.create_subscription(Twist, '/controller/cmd_vel', lambda m: self.on_cmd('teleop', m), 10)
-        self.create_subscription(Twist, '/cmd_vel', lambda m: self.on_cmd('nav2', m), 10)
+        self._sub(LaserScan, '/scan', self.on_scan, sd)
+        self._sub(Image, '/depth_cam/rgb/image_raw', self.on_rgb, sd)
+        self._sub(Image, '/depth_cam/depth/image_raw', self.on_depth, sd)
+        self._sub(Odometry, '/odom', self.on_odom, sd)
+        # path traces on the map: wheel odometry vs EKF vs AMCL map pose (drift demo)
+        self.traces = Traces()
+        self._sub(Odometry, '/odom_raw', self.on_odom_raw, sd)
+        self._sub(Imu, '/imu', self.on_imu, sd)
+        self._sub(Joy, '/joy', self.on_joy, 10)
+        self._sub(UInt16, '/ros_robot_controller/battery', self.on_batt, 10)
+        self._sub(Twist, '/controller/cmd_vel', lambda m: self.on_cmd('teleop', m), 10)
+        self._sub(Twist, '/cmd_vel', lambda m: self.on_cmd('nav2', m), 10)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(OccupancyGrid, '/map', self.on_map, latched)
-        self.create_subscription(Path, '/plan', self.on_plan, 10)
+        self._sub(OccupancyGrid, '/map', self.on_map, latched)
+        self._sub(Path, '/plan', self.on_plan, 10)
         # AMCL (2D navigation): pose + uncertainty, and the particle cloud for the live map
-        self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl, latched)
-        self.create_subscription(ParticleCloud, '/particle_cloud', self.on_particles, sd)
+        self._sub(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl, latched)
+        self._sub(ParticleCloud, '/particle_cloud', self.on_particles, sd)
         self.amcl_nomotion = self.create_client(Empty, '/request_nomotion_update')
         self.amcl, self.particles = None, []
         # GTSAM lidar/gyro odometry (gtsam_slam node)
-        self.create_subscription(String, '/gtsam/status', self.on_gtsam_status, 10)
-        self.create_subscription(Path, '/gtsam/path', self.on_gtsam_path, 1)
+        self._sub(String, '/gtsam/status', self.on_gtsam_status, 10)
+        self._sub(Path, '/gtsam/path', self.on_gtsam_path, 1)
+        # live COCO detection (yolo_live node, started from the dashboard)
+        self._sub(Image, '/yolo/image', self.on_yolo_image, 1)
+        self._sub(String, '/yolo/detections', self.on_yolo_dets, 1)
         self.gtsam_reanchor = self.create_client(Trigger, '/gtsam/reanchor')
         self.gtsam_path, self.gtsam_frame = [], 'gtsam_odom'
         self.estop_pub = self.create_publisher(Twist, '/controller/cmd_vel', 1)
         self.initpose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
         self.tf = Buffer()
-        self.tf_listener = TransformListener(self.tf, self)
+        # Own thread: /tf arrives at 50-100 Hz and used to starve the sensor callbacks (all topics
+        # read ~1.4 Hz on the loaded Nano, so burst mode refused to start).
+        self.tf_listener = TransformListener(self.tf, self, spin_thread=True)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.nav_cancel_all = self.create_client(CancelGoal, 'navigate_to_pose/_action/cancel_goal')
         self.goal_handle = None
+        self.create_timer(0.2, lambda: self.traces.tick(self.robot_pose('map')))
         self.goal = None
         self.nav_state = {'state': 'idle'}
         self.map_png, self.map_info, self.map_ver = None, None, 0
         self.plan = []
         self.last_scan = None
+        self.raw_rgb = self.raw_depth = None
+
+    def _sub(self, typ, topic, cb, qos):
+        """Each subscription in its own group: topics run in parallel on the executor's threads
+        (one shared group made them take turns), but one topic never runs twice at once."""
+        return self.create_subscription(typ, topic, cb, qos, callback_group=MutuallyExclusiveCallbackGroup())
 
     def set(self, key, val, topic):
         with self.lock:
@@ -140,6 +167,8 @@ class Sensors(Node):
         return None
 
     def on_rgb(self, m):
+        with self.lock:
+            self.raw_rgb = m                # burst mode saves these directly to the SSD
         img = self._img(m)
         if img is not None:
             ok, j = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 75])
@@ -149,7 +178,25 @@ class Sensors(Node):
                     self.frame_id['rgb'] += 1
         self.set('rgb', {'w': m.width, 'h': m.height, 'enc': m.encoding}, '/depth_cam/rgb/image_raw')
 
+    def on_yolo_image(self, m):
+        img = self._img(m)
+        if img is not None:
+            ok, j = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                with self.lock:
+                    self.jpeg['yolo'] = j.tobytes()
+                    self.frame_id['yolo'] += 1
+
+    def on_yolo_dets(self, m):
+        try:
+            d = json.loads(m.data)
+        except ValueError:
+            return
+        self.set('yolo', d, '/yolo/detections')
+
     def on_depth(self, m):
+        with self.lock:
+            self.raw_depth = m
         d = self._img(m)
         if d is None:
             return
@@ -172,9 +219,15 @@ class Sensors(Node):
             'min_m': round(float(valid.min()) / 1000, 2) if valid.size else None,
         }, '/depth_cam/depth/image_raw')
 
+    def on_odom_raw(self, m):
+        t = m.twist.twist
+        self.traces.on_wheel(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, t.linear.x, t.linear.y, t.angular.z)
+        self.rate['/odom_raw'].tick()
+
     def on_odom(self, m):
         p, q, t = m.pose.pose.position, m.pose.pose.orientation, m.twist.twist
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        self.traces.on_ekf(p.x, p.y, yaw)
         self.set('odom', {'x': round(p.x, 2), 'y': round(p.y, 2), 'yaw_deg': round(math.degrees(yaw), 1),
                           'vx': round(t.linear.x, 2), 'vy': round(t.linear.y, 2),
                           'wz': round(t.angular.z, 2)}, '/odom')
@@ -208,6 +261,7 @@ class Sensors(Node):
         if ok:
             q = i.origin.orientation
             with self.lock:
+                self.map_grid = g                                 # burst mode checks the lidar against it
                 self.map_png = png.tobytes()
                 self.map_ver += 1
                 self.map_info = {'res': i.resolution, 'w': i.width, 'h': i.height,
@@ -360,6 +414,12 @@ class Sensors(Node):
                           'label': self.goal and self.goal['label']}
         self.goal_handle = None
 
+    def cancel_all_goals(self):
+        """E-STOP: cancel every NavigateToPose goal, the patrol's too (empty request = all goals)."""
+        if self.nav_cancel_all.service_is_ready():
+            self.nav_cancel_all.call_async(CancelGoal.Request())
+        self.goal = None
+
     def cancel_goal(self):
         if self.goal_handle is None:
             return False, 'No active goal.'
@@ -367,14 +427,14 @@ class Sensors(Node):
         self.goal = None
         return True, 'Goal cancelled - robot stops.'
 
-    def set_initial_pose(self, x, y, yaw):
+    def set_initial_pose(self, x, y, yaw, tight=False):
         m = PoseWithCovarianceStamped()
         m.header.frame_id = 'map'
         m.header.stamp = self.get_clock().now().to_msg()
         m.pose.pose = self._pose(x, y, yaw).pose
         cov = [0.0] * 36
-        cov[0] = cov[7] = 0.05            # +-0.22 m: you clicked roughly the right spot
-        cov[35] = 0.03                    # +-10 deg
+        cov[0] = cov[7] = 0.01 if tight else 0.05     # +-0.1 m from Auto-locate, +-0.22 m from a click
+        cov[35] = 0.008 if tight else 0.03            # +-5 deg / +-10 deg
         m.pose.covariance = cov
         for _ in range(3):
             self.initpose_pub.publish(m)
@@ -414,7 +474,7 @@ LEFTOVER_PROG = re.compile(
     r'imu_complementary_filter|laser_filters|sllidar_ros2|rtabmap_\w+|nav2_\w+|rclcpp_components|joy|slam_toolbox)/'
     r'|^/home/ubuntu/third_party_ros2/'          # sllidar_node (lidar driver) lives here
     r'|astra_bridge\.py$'
-    r'|/lib/ame505_bringup/(xbox_teleop|checkpoint_recorder|patrol|frame_recorder|depth_obstacles|gtsam_slam|lifecycle_guard)$)')
+    r'|/lib/ame505_bringup/(xbox_teleop|checkpoint_recorder|patrol|frame_recorder|depth_obstacles|gtsam_slam|lifecycle_guard|sim_robot|yolo_live|cmd_vel_watchdog)$)')
 
 
 def _leftover_pids():
@@ -441,6 +501,8 @@ def kill_leftovers():
     """Kill orphaned robot processes (never the dashboard itself). Returns how many were found."""
     pids = _leftover_pids()
     found = len(pids)
+    if not pids:
+        return 0                                   # nothing to wait for (keeps E-STOP fast)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         for p in pids:
             try:
@@ -463,7 +525,14 @@ class Manager:
         self.patrol = None
         self.gtsam = None
         self.gtsam_check = {}
+        self.yolo = None
+        self.key_t, self.key_moving = 0.0, False
+        self.demo = {'state': 'idle', 'id': 0}
+        self.burst = None          # burst.BurstRun while burst mode runs (and after, for its status)
+        self.cam_proc = None       # Astra bridge started by burst mode when navigation ran without camera
+        threading.Thread(target=self.key_deadman, daemon=True).start()
         self.mode = 'idle'
+        self.stopping = False      # True while _stop_job runs: no second Stop, no Start
         self.kind = '2d'
         self.auto_pose = False
         self.map = None
@@ -483,6 +552,8 @@ class Manager:
 
     def start(self, mode, name, new=False, rviz=False, map3d=False, camera=False):
         with self.lock:
+            if self.stopping:
+                return False, 'Still stopping the last run. Try again in a few seconds.'
             if self.running():
                 return False, f'{self.mode} is already running. Stop it first.'
             if mode != 'drive' and not NAME_RE.match(name or ''):
@@ -524,8 +595,9 @@ class Manager:
             self.auto_pose = mode == 'navigation' and kind == '2d'
             with self.node.lock:                   # forget the previous run's map / AMCL state
                 self.node.map_png, self.node.map_info, self.node.plan = None, None, []
+                self.node.map_grid = None
                 self.node.particles = []
-            self.node.amcl = None
+                self.node.amcl = None
             if mode == 'drive':
                 self.job = 'Starting... sensors appear in ~10 s. Then hold LB to drive.'
             elif mode == 'mapping':
@@ -552,9 +624,16 @@ class Manager:
             pass
 
     def stop(self, save):
-        if not self.running():
-            self.mode = 'idle'
-            return False, 'Nothing is running.'
+        with self.lock:
+            if self.stopping:
+                return False, 'Already stopping.'
+            if not self.running():
+                self.mode = 'idle'
+                # A restarted dashboard does not own the launch an earlier one started.
+                if kill_leftovers():
+                    return True, 'Stopped leftover robot software. ' + board_stop()[1]
+                return False, 'Nothing is running.'
+            self.stopping = True
         threading.Thread(target=self._stop_job, args=(save,), daemon=True).start()
         return True, 'Stopping...'
 
@@ -608,6 +687,7 @@ class Manager:
             self.job = f'Error while stopping: {e}'
         finally:
             self.mode = 'idle'
+            self.stopping = False
 
     def reconstruct(self, name):
         try:
@@ -684,15 +764,245 @@ class Manager:
         threading.Thread(target=job, daemon=True).start()
         return True, f'Checking GTSAM on saved map {name}...'
 
+    # ---------- live YOLO (COCO detection on the camera; never drives) ----------
+    def yolo_running(self):
+        return self.yolo is not None and self.yolo.poll() is None
+
+    def start_yolo(self):
+        if self.yolo_running():
+            return False, 'YOLO is already running.'
+        with self.node.lock:
+            self.node.v.pop('yolo', None)
+            self.node.jpeg['yolo'] = None
+        logf = open(os.path.join(data_dir('logs'), f'yolo_{time.strftime("%Y%m%d_%H%M%S")}.log'), 'w')
+        self.yolo = subprocess.Popen(['ros2', 'run', 'ame505_bringup', 'yolo_live'], stdout=logf,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+        return True, ('YOLO starting (~20 s to load on the Nano, ~0.5 s per frame, ~450 MB RAM). '
+                      'Needs the camera: start with "camera" ticked.')
+
+    def stop_yolo(self):
+        if not self.yolo_running():
+            return False, 'YOLO is not running.'
+        self._stop_proc(self.yolo, 5)
+        with self.node.lock:
+            self.node.v.pop('yolo', None)
+            self.node.jpeg['yolo'] = None
+        return True, 'YOLO stopped (memory released).'
+
+    # ---------- demo at a checkpoint: drive there, YOLO on, photos, snapshot ----------
+    def demo_running(self):
+        return self.demo.get('state') not in ('idle', 'done', 'failed')
+
+    def start_demo(self, cp_id, n=6, session='demo', scene='normal', hazard='none', objects='', note=''):
+        if self.mode != 'navigation' or not self.running():
+            return False, 'Start navigation first (tick "camera").'
+        if self.demo_running():
+            return False, 'A demo is already running.'
+        if self.burst_running():
+            return False, 'Burst mode is running. Stop it first.'
+        cps = {c['id']: c for c in load_checkpoints(self.map)}
+        if cp_id not in cps:
+            return False, f'Unknown checkpoint {cp_id} (map {self.map} has: {", ".join(cps) or "none"}).'
+        if scene not in ('normal', 'hazard') or hazard not in ('none', 'blocked_exit', 'obstructed_walkway',
+                                                              'open_door', 'multiple'):
+            return False, 'Unknown scene / hazard type.'
+        if scene == 'hazard' and hazard == 'none':
+            return False, 'A hazard scene needs a hazard type.'
+        for v in (session, objects, note):
+            if not re.match(r'^[A-Za-z0-9_ ,.-]{0,60}$', v):
+                return False, 'Use letters, digits, space , . _ - in session / objects / note.'
+        args = dict(cp=cps[cp_id], n=max(1, min(int(n), 30)), session=session or 'demo', scene=scene,
+                    hazard=hazard if scene == 'hazard' else 'none', objects=objects, note=note)
+        self.demo = {'state': 'starting', 'id': self.demo.get('id', 0) + 1, 'cp': cp_id, 'msg': 'starting'}
+        threading.Thread(target=self._demo_job, kwargs=args, daemon=True).start()
+        return True, f'Demo at {cp_id}: driving there, then YOLO + {args["n"]} photos + snapshot.'
+
+    def _demo_step(self, state, msg):
+        self.demo.update(state=state, msg=msg)
+        self.job = f'Demo {self.demo.get("cp")}: {msg}'
+
+    def _demo_job(self, cp, n, session, scene, hazard, objects, note):
+        node = self.node
+        try:
+            if not self.yolo_running():
+                self.start_yolo()
+            ok, msg = node.send_goal(cp['x'], cp['y'], cp['yaw'], cp['id'])
+            if not ok:
+                return self._demo_step('failed', msg)
+            self._demo_step('driving', f'driving to {cp["id"]}')
+            t0 = time.time()
+            while time.time() - t0 < 180:
+                st = node.nav_state.get('state')
+                if st == 'arrived':
+                    break
+                if st in ('failed', 'canceled', 'rejected') or self.mode != 'navigation':
+                    return self._demo_step('failed', f'navigation {st}: drive there by hand and press Demo again')
+                time.sleep(0.5)
+            else:
+                return self._demo_step('failed', 'did not arrive within 3 min')
+            self._demo_step('settling', 'arrived - holding still 4 s (camera is 1-7 s late)')
+            time.sleep(4)
+            t0 = time.time()
+            while node.rate['/yolo/detections'].hz() < 0.2 and time.time() - t0 < 60:
+                self._demo_step('yolo', f'waiting for YOLO ({int(time.time() - t0)} s)')
+                time.sleep(1)
+            self._demo_step('capturing', f'capturing {n} photos')
+            cmd = ['ros2', 'run', 'ame505_bringup', 'capture_dataset', '--session', session,
+                   '--checkpoint', cp['id'], '--scene', scene, '--hazard', hazard, '--n', str(n)]
+            if objects:
+                cmd += ['--objects', objects]
+            if note:
+                cmd += ['--note', note]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            lines = (r.stdout + r.stderr).strip().splitlines()
+            if r.returncode != 0:
+                return self._demo_step('failed', f'capture failed: {lines[-1] if lines else r.returncode}')
+            ok, msg = save_snapshot(node, self, {'note': f'demo {cp["id"]} {scene} {hazard} {note}'.strip()})
+            self.demo['snapshot'] = msg
+            self._demo_step('done', f'done: {lines[-1] if lines else "photos saved"} | {msg}')
+        except Exception as e:  # noqa: BLE001  (a demo must never take the dashboard down)
+            self._demo_step('failed', f'error: {e}')
+
+    # ---------- burst mode: every checkpoint, several bursts with nudges in between ----------
+    def burst_running(self):
+        return self.burst is not None and self.burst.status.get('state') not in ('done', 'failed', 'stopped')
+
+    def ensure_camera(self, wait=25.0):
+        """Start the Astra bridge if the camera is silent (navigation started without "camera")."""
+        if self.node.rate['/depth_cam/rgb/image_raw'].hz() >= 0.2:
+            return True, ''
+        if not self.running():
+            return False, 'Start the robot software first.'
+        if self.cam_proc is None or self.cam_proc.poll() is not None:
+            bridge = os.environ.get('AME505_ASTRA_BRIDGE',
+                                    os.path.expanduser('~/jetauto_toolkit/scripts/camera/astra_bridge.py'))
+            if not os.path.exists(bridge):
+                return False, f'Camera bridge not found ({bridge}).'
+            logf = open(os.path.join(data_dir('logs'), f'camera_{time.strftime("%Y%m%d_%H%M%S")}.log'), 'w')
+            self.cam_proc = subprocess.Popen(['python3', bridge], stdout=logf, stderr=subprocess.STDOUT,
+                                             start_new_session=True)
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            time.sleep(0.5)
+            if self.node.rate['/depth_cam/rgb/image_raw'].hz() >= 0.2 and self.node.raw_depth is not None:
+                return True, ''
+        return False, ('Camera did not start within 25 s. Hiwonder\'s ROS 1 camera container may be down '
+                       '(power-cycle the robot) or check logs/camera_*.log on the SSD.')
+
+    def start_burst(self, body):
+        mode = 'here' if body.get('mode') == 'here' else 'route'
+        if not self.running() or self.mode not in (('navigation',) if mode == 'route' else
+                                                  ('drive', 'mapping', 'navigation')):
+            return False, ('Start navigation first.' if mode == 'route' else
+                           'Start the robot first (Drive, or Navigation).')
+        if self.burst_running() or self.demo_running():
+            return False, 'Burst mode or a demo is already running.'
+        if mode == 'here':
+            spot = str(body.get('spot', '')).strip()
+            if not NAME_RE.match(spot):
+                return False, 'Checkpoint name: letters, numbers, _ or - (e.g. cp_03).'
+            cps = [{'id': spot}]
+        else:
+            cps = load_checkpoints(self.map)
+            if not cps:
+                return False, f'Map {self.map} has no checkpoints. Save some first (Xbox Y during navigation).'
+            want = [c.strip() for c in str(body.get('checkpoints', 'all')).split(',') if c.strip()]
+            if want and want != ['all']:
+                known = {c['id']: c for c in cps}
+                bad = [c for c in want if c not in known]
+                if bad:
+                    return False, f'Unknown checkpoint(s) {", ".join(bad)} (map {self.map} has: {", ".join(known)}).'
+                cps = [known[c] for c in want]
+        scene, hazard = str(body.get('scene', 'normal')), str(body.get('hazard', 'none'))
+        hazards = ('none', 'blocked_exit', 'obstructed_walkway', 'open_door', 'multiple')
+        if scene not in ('normal', 'hazard') or hazard not in hazards:
+            return False, 'Unknown scene / hazard type.'
+        if scene == 'hazard' and hazard == 'none':
+            return False, 'A hazard scene needs a hazard type.'
+        session, objects = str(body.get('session', 'burst')).strip() or 'burst', str(body.get('objects', '')).strip()
+        for v in (session, objects):
+            if not re.match(r'^[A-Za-z0-9_ ,.-]{0,60}$', v):
+                return False, 'Use letters, digits, space , . _ - in session / objects.'
+        try:
+            photos, positions = int(body.get('photos', 120)), int(body.get('positions', 12))
+            nudge_cm = max(0.0, min(float(body.get('nudge_cm', 5)), 10.0))
+            nudge_deg = max(0.0, min(float(body.get('nudge_deg', 8)), 15.0))
+        except (TypeError, ValueError):
+            return False, 'Photos, positions and nudge sizes must be numbers.'
+        self.burst = burst.start(self, cps, mode=mode, session=session.replace(' ', '_'), scene=scene,
+                                 hazard=hazard if scene == 'hazard' else 'none', objects=objects,
+                                 photos=photos, positions=positions, nudge_cm=nudge_cm, nudge_deg=nudge_deg)
+        b = self.burst
+        where = f'at {cps[0]["id"]}' if mode == 'here' else f'at {len(cps)} checkpoint(s)'
+        return True, (f'Burst {where}: {b.photos} photos over {b.positions} nudge positions '
+                      f'({nudge_cm:g} cm / {nudge_deg:g} deg). Saving to {data_dir("dataset")}/{b.session}')
+
+    def initial_locate(self, home):
+        """Navigation just came up: find the robot with the lidar on the whole map instead of assuming
+        it stands at home (it usually doesn't, and AMCL then stays unsure). Home if that fails."""
+        time.sleep(2.0)                                   # first scans + map in the dashboard
+        ok, msg, _ = burst.relocate(self.node)
+        if not ok:
+            self.node.set_initial_pose(home['x'], home['y'], home['yaw'])
+            msg = 'Start pose: home (lidar locate failed: ' + msg + ')'
+        self.job = 'Start pose: ' + msg if ok else msg
+
+    def auto_locate(self):
+        if self.mode != 'navigation' or not self.running():
+            return False, 'Start navigation first.'
+        self.job = 'Auto-locate: matching the lidar against the whole map (~5 s)...'
+        ok, msg, _ = burst.relocate(self.node)
+        return ok, msg
+
+    def stop_burst(self):
+        if not self.burst_running():
+            return False, 'Burst mode is not running.'
+        self.burst.stop_flag = True
+        self.node.cancel_goal()
+        self.estop_twist()
+        return True, 'Burst mode stopping (the robot stops now; the current photo burst finishes).'
+
+    # ---------- keyboard drive (dashboard): same topic as the Xbox teleop ----------
+    KEY_MAX = (0.30, 0.30, 1.0)          # m/s, m/s, rad/s (Xbox turbo limits)
+
+    def teleop(self, x, y, z):
+        if not self.running() or self.mode not in ('drive', 'mapping', 'navigation'):
+            return False, 'Start driving, mapping or navigation first.'
+        if (x or y or z) and self.burst_running():
+            self.burst.stop_flag = True    # manual control overrides burst mode
+        if self.node.nav_state.get('state') in ('driving', 'sending'):
+            self.node.cancel_goal()        # manual control overrides the current Nav2 goal
+        lx, ly, lz = self.KEY_MAX
+        t = Twist()
+        t.linear.x = float(max(-lx, min(lx, x)))
+        t.linear.y = float(max(-ly, min(ly, y)))
+        t.angular.z = float(max(-lz, min(lz, z)))
+        self.node.estop_pub.publish(t)
+        self.key_t = time.time()
+        self.key_moving = bool(t.linear.x or t.linear.y or t.angular.z)
+        return True, ''
+
+    def key_deadman(self):
+        """Browser sends keys at 10 Hz while held: no update for 0.4 s (tab closed, Wi-Fi drop) -> stop."""
+        while True:
+            time.sleep(0.1)
+            if self.key_moving and time.time() - self.key_t > 0.4:
+                self.key_moving = False
+                self.estop_twist()
+
     def estop_twist(self):
         for _ in range(5):
             self.node.estop_pub.publish(Twist())
             time.sleep(0.02)
 
     def estop(self):
+        if self.burst is not None:
+            self.burst.stop_flag = True    # burst mode must not send another goal or nudge
+        self.node.cancel_all_goals()       # Nav2 then commands zero itself, before anything is killed
         self.estop_twist()
         self._stop_proc(self.patrol, 3)
         if not self.running():
+            kill_leftovers()               # an orphaned driver would keep the motor port busy
             ok, bmsg = board_stop()        # nothing running: talk to the motor board directly
             return True, 'E-STOP: ' + bmsg
         if self.mode in ('navigation', 'drive'):
@@ -812,6 +1122,15 @@ def load_checkpoints(name):
     return []
 
 
+def last_inspections(n=20):
+    """Newest-first rows of inspections/index.csv (written by the inspection node)."""
+    path = os.path.join(data_dir('inspections'), 'index.csv')
+    if not os.path.exists(path):
+        return []
+    with open(path, newline='') as f:
+        return list(csv.DictReader(f))[-n:][::-1]
+
+
 def list_files():
     def info(p):
         return {'name': os.path.basename(p), 'mb': round(os.path.getsize(p) / 1e6, 1),
@@ -834,6 +1153,36 @@ def list_files():
             'data_dir': data_dir()}
 
 
+def save_snapshot(node, mgr, body):
+    """Presentation pictures: camera, depth, YOLO (as streamed) + the map and 3D views the browser
+    sends as PNG data URLs + a small JSON with the robot state. -> $AME505_DATA/presentation/<time>/"""
+    out = data_dir(os.path.join('presentation', time.strftime('%Y%m%d_%H%M%S')))
+    saved = []
+    with node.lock:
+        jpgs = {k: v for k, v in node.jpeg.items() if v is not None}
+    for k, jpg in jpgs.items():
+        with open(os.path.join(out, f'{k}.jpg'), 'wb') as f:
+            f.write(jpg)
+        saved.append(k)
+    for k in ('map', 'robot3d'):
+        url = body.get(k) or ''
+        if url.startswith('data:image/png;base64,'):
+            with open(os.path.join(out, f'{k}.png'), 'wb') as f:
+                f.write(base64.b64decode(url.split(',', 1)[1]))
+            saved.append(k)
+    v, _ = node.snapshot()
+    rp = node.robot_pose()
+    with open(os.path.join(out, 'state.json'), 'w') as f:
+        json.dump({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'mode': mgr.mode, 'map': mgr.map,
+                   'note': str(body.get('note', ''))[:200],
+                   'robot_map_pose': [round(x, 3) for x in rp] if rp else None,
+                   'localization': node.localization(), 'yolo': v.get('yolo'), 'battery': v.get('battery')},
+                  f, indent=1)
+    if not saved:
+        return False, 'Nothing to save yet (no camera / map on screen).'
+    return True, f'Snapshot saved: {", ".join(saved)} -> {out}'
+
+
 def create_app(node, mgr):
     app = Flask(__name__, static_folder=None)
 
@@ -854,6 +1203,8 @@ def create_app(node, mgr):
             'patrol': mgr.patrol is not None and mgr.patrol.poll() is None,
             'job': mgr.job, 'last_saved': mgr.last_saved, 'sensors': v, 'rates': rates,
             'log': mgr.log_tail(), 'gtsam_running': mgr.gtsam_running(), 'gtsam_check': mgr.gtsam_check,
+            'yolo_running': mgr.yolo_running(), 'demo': mgr.demo,
+            'burst': mgr.burst.status if mgr.burst else {'state': 'idle'},
         })
 
     @app.get('/api/scan')
@@ -899,8 +1250,7 @@ def create_app(node, mgr):
                 if phase == 'ready' and mgr.auto_pose:
                     mgr.auto_pose = False
                     h = get_home(name)
-                    threading.Thread(target=node.set_initial_pose, args=(h['x'], h['y'], h['yaw']),
-                                     daemon=True).start()
+                    threading.Thread(target=mgr.initial_locate, args=(h,), daemon=True).start()
                 if phase == 'ready' and loc and loc['quality'] == 'poor':
                     phase = 'lost'                # AMCL unsure: ask the user to Set pose
             else:
@@ -913,7 +1263,7 @@ def create_app(node, mgr):
                 'home': get_home(name) if name else None, 'checkpoints': load_checkpoints(name),
                 'gtsam': node.gtsam_overlay('map') if mgr.gtsam_running() else None,
                 'loc': loc, 'particles': list(node.particles) if mgr.mode == 'navigation' else [],
-                'kind': mgr.kind,
+                'kind': mgr.kind, 'traces': node.traces.snapshot(),
             })
         if mgr.running() and mgr.mode == 'drive' and mgr.gtsam_running():
             # Just driving (no map): show GTSAM vs wheel/EKF odometry live in the odom frame.
@@ -937,10 +1287,14 @@ def create_app(node, mgr):
         body = request.get_json(silent=True) or {}
         if action == 'start_drive':
             ok, msg = mgr.start('drive', None, rviz=bool(body.get('rviz')))
+        elif action == 'trace_reset':
+            node.traces.reset()
+            ok, msg = True, 'Path traces reset: wheel, EKF and AMCL traces start again from here.'
         elif action == 'start_mapping':
             ok, msg = mgr.start('mapping', body.get('map', 'lab2d'), bool(body.get('new')), bool(body.get('rviz')),
                                 map3d=bool(body.get('map3d')), camera=bool(body.get('camera')))
         elif action == 'start_navigation':
+            node.traces.reset()
             ok, msg = mgr.start('navigation', body.get('map', 'lab2d'), rviz=bool(body.get('rviz')),
                                 camera=bool(body.get('camera')))
         elif action == 'stop_save':
@@ -995,6 +1349,25 @@ def create_app(node, mgr):
             ok, msg = mgr.stop_gtsam()
         elif action == 'gtsam_reanchor':
             ok, msg = node.reanchor_gtsam()
+        elif action == 'teleop':
+            ok, msg = mgr.teleop(float(body.get('x', 0)), float(body.get('y', 0)), float(body.get('z', 0)))
+            return jsonify({'ok': ok, 'msg': msg}), (200 if ok else 400)
+        elif action == 'demo_checkpoint':
+            ok, msg = mgr.start_demo(str(body.get('id', 'cp_01')), body.get('n', 6), str(body.get('session', 'demo')),
+                                     str(body.get('scene', 'normal')), str(body.get('hazard', 'none')),
+                                     str(body.get('objects', '')), str(body.get('note', '')))
+        elif action == 'burst_start':
+            ok, msg = mgr.start_burst(body)
+        elif action == 'auto_locate':
+            ok, msg = mgr.auto_locate()
+        elif action == 'burst_stop':
+            ok, msg = mgr.stop_burst()
+        elif action == 'snapshot':
+            ok, msg = save_snapshot(node, mgr, body)
+        elif action == 'start_yolo':
+            ok, msg = mgr.start_yolo()
+        elif action == 'stop_yolo':
+            ok, msg = mgr.stop_yolo()
         elif action == 'gtsam_check':
             ok, msg = mgr.gtsam_check_async(body.get('map', ''))
         else:
@@ -1006,6 +1379,75 @@ def create_app(node, mgr):
     @app.get('/files/maps_3d/<path:name>')
     def ply(name):
         return send_from_directory(data_dir('maps_3d'), name)
+
+    urdf_cache = {}
+
+    @app.get('/api/urdf')
+    def urdf():
+        """The robot model (xacro expanded once) for the 3D view."""
+        if 'xml' not in urdf_cache:
+            try:
+                urdf_cache['xml'] = subprocess.run(
+                    ['xacro', os.path.join(DESC, 'urdf', 'jetauto.xacro')],
+                    capture_output=True, text=True, timeout=60, check=True).stdout
+            except (OSError, subprocess.SubprocessError) as e:
+                return Response(f'xacro failed: {e}', status=500)
+        return Response(urdf_cache['xml'], mimetype='application/xml')
+
+    @app.get('/meshes/<path:name>')
+    def mesh(name):
+        return send_from_directory(os.path.join(DESC, 'meshes'), name)
+
+    @app.get('/api/inspections')
+    def inspections():
+        return jsonify(last_inspections())
+
+    @app.get('/files/inspections/<path:name>')
+    def inspection_file(name):
+        return send_from_directory(data_dir('inspections'), name)
+
+    # ---------- Record screen: the browser streams the video to the robot's SSD every second ----------
+    # (it used to keep the whole video in browser memory until Stop, which could crash a long recording
+    # and lost everything if the tab closed). Files: $AME505_DATA/recordings/dashboard_<time>.webm
+    REC_RE = re.compile(r'^dashboard_\d{8}_\d{6}\.webm$')
+
+    @app.post('/api/record/start')
+    def record_start():
+        name = f'dashboard_{time.strftime("%Y%m%d_%H%M%S")}.webm'
+        open(os.path.join(data_dir('recordings'), name), 'wb').close()
+        return jsonify({'ok': True, 'name': name, 'msg': f'Recording to the robot SSD: recordings/{name}'})
+
+    @app.post('/api/record/chunk/<name>')
+    def record_chunk(name):
+        if not REC_RE.match(name):
+            abort(400)
+        path = os.path.join(data_dir('recordings'), name)
+        if not os.path.exists(path):
+            abort(404)
+        with open(path, 'ab') as f:
+            f.write(request.get_data())
+        return jsonify({'ok': True, 'bytes': os.path.getsize(path)})
+
+    @app.post('/api/record/stop/<name>')
+    def record_stop(name):
+        if not REC_RE.match(name):
+            abort(400)
+        path = os.path.join(data_dir('recordings'), name)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        return jsonify({'ok': True, 'name': name, 'bytes': size, 'url': f'/files/recordings/{name}',
+                        'msg': f'Recording saved on the robot SSD: {path} ({size / 1e6:.1f} MB)'})
+
+    @app.get('/files/recordings/<path:name>')
+    def recording_file(name):
+        return send_from_directory(data_dir('recordings'), name, as_attachment=True)
+
+    @app.get('/files/dataset/<path:name>')
+    def dataset_file(name):
+        return send_from_directory(data_dir('dataset'), name)
+
+    @app.get('/files/presentation/<path:name>')
+    def presentation_file(name):
+        return send_from_directory(data_dir('presentation'), name)
 
     @app.get('/files/gtsam/<path:name>')
     def gtsam_file(name):
@@ -1039,7 +1481,7 @@ def create_app(node, mgr):
 
     @app.get('/stream/<kind>')
     def stream(kind):
-        if kind not in ('rgb', 'depth'):
+        if kind not in ('rgb', 'depth', 'yolo'):
             abort(404)
         return mjpeg(kind)
 
@@ -1049,15 +1491,19 @@ def create_app(node, mgr):
 def main():
     rclpy.init()
     node = Sensors()
-    ex = MultiThreadedExecutor(num_threads=3)
+    ex = MultiThreadedExecutor(num_threads=4)
     ex.add_node(node)
     threading.Thread(target=ex.spin, daemon=True).start()
     mgr = Manager(node)
     app = create_app(node, mgr)
-    print(f'\n  AME 505 dashboard:  http://localhost:{PORT}   (laptop: http://<robot-ip>:{PORT})\n', flush=True)
+    # `dashboard.sh restart` escalates to SIGTERM: exit through the `finally` below so the
+    # running launch is stopped instead of being left behind as an orphan.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    print(f'\n  Safety Inspection Robot dashboard:  http://localhost:{PORT}   (laptop: http://<robot-ip>:{PORT})\n', flush=True)
     try:
         app.run(host='0.0.0.0', port=PORT, threaded=True, use_reloader=False)
     finally:
+        mgr._stop_proc(mgr.yolo, 3)
         if mgr.running():
             print('Stopping running launch (Ctrl+C)...', flush=True)
             mgr._stop_proc(mgr.patrol, 3)
