@@ -1,6 +1,6 @@
 # Hazard detection: dataset tools and the depth-rule baseline
 
-Runs on a laptop with Python 3, NumPy, OpenCV and PyYAML. No ROS, no robot.
+Runs on a laptop (Python 3.10+, `pip install -r ml/requirements.txt`). No ROS, no robot.
 
 | Step | Command | What it does |
 |---|---|---|
@@ -18,6 +18,11 @@ Runs on a laptop with Python 3, NumPy, OpenCV and PyYAML. No ROS, no robot.
 | Classifier + anomaly | `python3 ml/anomaly_eval.py <dataset> [--save-final M.pkl] [--save-folds DIR]` | adds "does this place look normal?" (kNN distance to clear frames); nested leave-one-scene-out; saved models for `predict.py` |
 | Live check on the robot | `python3 ml/live_hazard.py --robot ubuntu@<robot-ip> --model classifier_anomaly.pkl --say` | laptop watches the robot's dataset over SSH; after each "Burst here" it scores the burst and writes HAZARD / NORMAL plus RGB, depth and 3D views and per-frame scores to `inspections/`, shown in the dashboard's Hazard detection panel. Needs `patch_bank.npz` next to the model and `pip install ultralytics` for the person labels |
 | Where (SPADE) | `python3 ml/where.py build <dataset>` | reference bank of clear frames for the anomaly map (Cohen & Hoshen 2020, RGB + HHA); `ml/hazard_viz.py` draws the 2D box, depth view and RGB-D point-cloud 3D box. Explanation only: the decision is `predict.py`'s |
+| OSHA pathway check | `python3 ml/pathway.py <folder> --labels labels.csv --out pathway_results.csv` | per frame: floor fit, 3D points in the walkway band, free walking width against the OSHA 0.71 m minimum (29 CFR 1910.37), people removed with YOLO; per-scene decision. No training |
+| New-day test | `python3 ml/compare_new_day.py <train dataset> <test folder> --labels labels.csv --pathway pathway_results.csv` | five classifiers on CNN vs HOG features, trained on Dataset 1, tested once on a later day |
+| Fusion | `python3 ml/fusion.py <train dataset> <test folder> --labels labels.csv --live <live work dir> --save fusion_model.pkl` | logistic regression (and a small tree) on 6 per-frame inputs: OSHA flag, free width, obstacle area, depth rule, CNN probability, CNN + anomaly score; `--save` writes the model for `live_hazard.py --fusion` |
+| Training curves | `python3 ml/training_curves.py <dataset> --epochs 8` | frozen features + linear head vs full fine-tuning of ResNet-18, loss / accuracy per epoch (`curves.json`) |
+| Figures | `python3 ml/showcase.py`, `ml/pathway_sheet.py`, `ml/scene3d.py` | colour / depth / 3D views of a scene with the walkway and the verdict, and a multi-view 3D scene from the nudged photos |
 | Tests | `python3 -m pytest ml/` | geometry of the rule, split rules, metrics, HOG, floor fit |
 | Placeholder data | `python3 ml/fake_dataset.py /tmp/fake` | rendered floor / wall / box scenes in the real file layout, to try the commands above |
 
@@ -156,6 +161,35 @@ python3 ml/predict.py $F/2026-11-25_run5_open_door__cp_05__open_door.pkl data/me
 python3 ml/predict.py $F/2026-11-25_run1__cp_07__none.pkl data/merged/2026-11-25/run1/cp_07                        # people -> NORMAL
 ```
 
+### Dataset 2 (2026-11-30): a new day, OSHA pathway check and fusion
+
+**Data.** A full patrol on 2026-11-30 with objects never used in development: 44 scenes (32 hazard, 12 clear),
+labelled per scene in `ml/labels/labels_20261130.csv` with the team definition of 2026-11-30 (a hazard is
+something standing in the walkway; furniture beside the path, an open doorway and people are normal).
+The open door was a hazard in Dataset 1, so the label rule changed between the two days.
+
+**Method.** Models are trained on Dataset 1 only and tested once on Dataset 2. `pathway.py` adds a geometry
+check that needs no training: per frame, the floor is fitted (`ground.py`), points 0.05-0.60 m above it in a
+band |x| <= 0.8 m and 0.4-2.0 m ahead are put on a 5 cm grid, walls and people are removed, and the widest free
+gap in the walkway is compared with the OSHA minimum of 0.71 m. `fusion.py` combines the geometry with the
+CNN scores (out-of-fold on Dataset 1, so the fusion learns how reliable they are on unseen scenes).
+
+| Model | Accuracy | Balanced acc. | Precision | Recall | False alarms |
+|---|---|---|---|---|---|
+| HOG + SVM | 0.57 | 0.63 | 0.84 | 0.50 | 0.25 |
+| CNN + logistic regression | 0.61 | 0.60 | 0.80 | 0.62 | 0.42 |
+| CNN + random forest | 0.66 | 0.69 | 0.87 | 0.62 | 0.25 |
+| CNN + anomaly score | 0.66 | 0.48 | 0.72 | 0.88 | 0.92 |
+| OSHA free-width rule* | 0.70 | 0.72 | 0.88 | 0.69 | 0.25 |
+| Fusion, decision tree* | 0.75 | 0.73 | 0.86 | 0.78 | 0.33 |
+| **Fusion, logistic regression*** | **0.77** | 0.71 | 0.84 | **0.84** | 0.42 |
+| Always "hazard" (reference) | 0.73 | 0.50 | 0.73 | 1.00 | 1.00 |
+
+\* The OSHA rule's settings were revised after looking at Dataset 2: development results, not a blind test.
+The CNN and the geometry miss different scenes (both find 14 of 32, CNN only 7, geometry only 8, neither 3):
+the CNN misses chairs pulled into the aisle (chairs look normal in training), the geometry misses flat or
+partly hidden objects. Fused, 27 of 32 hazard scenes are found, with 5 of 12 clear scenes flagged.
+
 ## Train and compare (after a data session)
 
 ```bash
@@ -173,6 +207,8 @@ for hazard vs normal (the proposal's metrics); accuracy and macro F1 are over th
 A hazard type that appears at only one checkpoint cannot be told apart from that location: give each
 hazard type at least two training checkpoints.
 
-## Not here yet
+## Not done
 
-YOLO fine-tuning on CVAT box labels, and the detector inside the inspection node.
+YOLO fine-tuning on CVAT box labels (COCO YOLO is used only to remove people and name objects), and the
+hazard model inside the on-robot inspection node: the decision runs on a laptop (`live_hazard.py`) that
+watches the robot over SSH.
